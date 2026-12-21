@@ -1,5 +1,6 @@
 # Downloaded Gamecast code (Gamehost fetches it on first launch)
 Gamecast/
+Gamecast-v1/
 
 # Per-install state: your servers, leagues and logs
 gamehost.json

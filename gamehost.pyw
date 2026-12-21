@@ -43,6 +43,16 @@ SHIM_FILE = os.path.join(APP_DIR, "gamehost_shim.js")
 LOG_DIR = os.path.join(APP_DIR, "logs")
 REPO_URL = "https://github.com/Soms-IFL/Gamecast"
 REPO_ZIP = REPO_URL + "/archive/HEAD.zip"
+
+# Gamecast versions Gamehost can install. Each has its own shared copy (settings key) and repo.
+VERSIONS = {
+    "2.0": {"label": "Gamecast 2.0", "about": "Season 5, two conferences, 3D Gamecast (latest)",
+            "repo": "https://github.com/Soms-IFL/Gamecast", "setting": "gamecast_dir", "folder": "Gamecast",
+            "size": "about 50 MB"},
+    "v1": {"label": "Gamecast v1", "about": "the original twelve-club league (archived, no longer updated)",
+           "repo": "https://github.com/Soms-IFL/v1", "setting": "gamecast_v1_dir", "folder": "Gamecast-v1",
+           "size": "a few MB"},
+}
 IS_WIN = os.name == "nt"
 NO_WINDOW = 0x08000000 if IS_WIN else 0           # CREATE_NO_WINDOW
 NEW_GROUP = 0x00000200 if IS_WIN else 0           # CREATE_NEW_PROCESS_GROUP
@@ -51,6 +61,7 @@ ANY_HOSTS = ("", "0.0.0.0", "::")
 
 DEFAULT_SETTINGS = {
     "gamecast_dir": os.path.join(APP_DIR, "Gamecast"),
+    "gamecast_v1_dir": os.path.join(APP_DIR, "Gamecast-v1"),
     "node": "node",
     "stop_timeout": 15,
     "theme": "dark",
@@ -62,7 +73,8 @@ SERVER_DEFAULTS = {
     "host": "0.0.0.0",
     "password": "",
     "data_dir": "",
-    "gamecast_dir": "",
+    "version": "2.0",          # which shared Gamecast copy to run, when gamecast_dir is empty
+    "gamecast_dir": "",        # a specific Gamecast folder instead (imported installs, custom copies)
     "api_rate": 120,
     "video_max_mb": 3072,
     "extra_args": "",
@@ -448,6 +460,7 @@ class Instance:
         self.restart_times = collections.deque()
         self.restart_job = None
         self.exit_code = None
+        self.run_dir = None         # the Gamecast folder the running process was started from
 
     @property
     def id(self):
@@ -847,6 +860,29 @@ class ServerDialog(Dialog):
         self.v["name"].trace_add("write", self._name_changed)
         r += 1
 
+        # Gamecast version: a shared copy (2.0 or v1) or a specific folder
+        self.choices = [(k, f"{v['label']}  —  {v['about']}") for k, v in VERSIONS.items()]
+        self.choices.append(("custom", "A specific Gamecast folder"))
+        self.orig_version = app.server_version(srv)[0] if srv.get("id") else None
+        start = "custom" if srv["gamecast_dir"] else srv.get("version", "2.0")
+        self.choice = tk.StringVar(value=dict(self.choices)[start])
+        self.label(f, "Gamecast", r)
+        ttk.Combobox(f, textvariable=self.choice, state="readonly", width=60,
+                     values=[t for _, t in self.choices]).grid(row=r, column=1, columnspan=2, sticky="ew")
+        self.choice.trace_add("write", lambda *a: self._version_changed())
+        r += 1
+        self.gc_row = row_frame(r)
+        self.gc_entry = ttk.Entry(self.gc_row, textvariable=self.v["gamecast_dir"])
+        self.gc_entry.pack(side="left", fill="x", expand=True)
+        self.gc_browse = Pill(self.gc_row, self.look, "Browse…", lambda: self._browse("gamecast_dir"), small=True)
+        self.gc_browse.pack(side="left", padx=(px(8), 0))
+        self.gc_row_index = r
+        r += 1
+        self.version_note = tk.Label(f, text="", font=self.look.f["sm"], fg=P["muted"], bg=bg, justify="left")
+        self.version_note.grid(row=r, column=1, columnspan=2, sticky="w", pady=(0, px(4)))
+        self.v["gamecast_dir"].trace_add("write", lambda *a: self._version_changed())
+        r += 1
+
         self.label(f, "Port", r)
         pf = row_frame(r)
         ttk.Spinbox(pf, from_=1, to=65535, textvariable=self.v["port"], width=8).pack(side="left")
@@ -884,13 +920,6 @@ class ServerDialog(Dialog):
         self.hint(f, "Holds the league, settings and videos. Pick an existing data folder to host that league.", r)
         r += 1
 
-        self.label(f, "Gamecast folder", r)
-        gf = row_frame(r)
-        ttk.Entry(gf, textvariable=self.v["gamecast_dir"]).pack(side="left", fill="x", expand=True)
-        Pill(gf, self.look, "Browse…", lambda: self._browse("gamecast_dir"), small=True).pack(side="left", padx=(px(8), 0))
-        r += 1
-        self.hint(f, "Optional. Empty uses the shared copy from Settings; another copy can run another version.", r)
-        r += 1
 
         self.label(f, "API rate limit", r)
         af = row_frame(r)
@@ -921,12 +950,40 @@ class ServerDialog(Dialog):
         self.add_button("Cancel", self.destroy)
         self.bind("<Return>", lambda e: self._ok())
         self._check_port()
+        self._version_changed()
         name_e.focus_set()
         self.after(50, name_e.focus_set)
         self.show()
 
     def _err(self, msg):
         self.app.alert("Check the server", msg, parent=self, tone="bad")
+
+    def _selected_version(self):
+        text = self.choice.get()
+        return next((k for k, t in self.choices if t == text), "2.0")
+
+    def _version_changed(self):
+        P = self.look.P
+        key = self._selected_version()
+        if key == "custom":
+            self.gc_row.grid()
+            d = self.v["gamecast_dir"].get().strip()
+            if not d:
+                note, color = "Choose the folder that holds Gamecast's server.js.", P["muted"]
+            elif self.app.gamecast_ok(d):
+                ver = gamecast_label(d)
+                note, color = f"Found {VERSIONS[ver]['label']} in this folder.", P["good"]
+            else:
+                note, color = "No Gamecast server.js in this folder.", P["bad"]
+        else:
+            self.gc_row.grid_remove()
+            shared = self.app.shared_dir(key)
+            if self.app.gamecast_ok(shared):
+                note, color = f"Installed in {shared}", P["muted"]
+            else:
+                note, color = (f"Not installed yet. Gamehost downloads it ({VERSIONS[key]['size']}) from "
+                               f"{VERSIONS[key]['repo']} when you save."), P["warn"]
+        self.version_note.config(text=note, fg=color)
 
     def _name_changed(self, *a):
         if self.data_dir_auto:
@@ -990,11 +1047,38 @@ class ServerDialog(Dialog):
                     os.path.normcase(os.path.abspath(data_dir)):
                 return self._err(f"“{s['name']}” already uses that data folder. Two servers sharing one "
                                  "league would overwrite each other's saves.")
+        key = self._selected_version()
+        gdir = self.v["gamecast_dir"].get().strip() if key == "custom" else ""
+        if key == "custom":
+            if not self.app.gamecast_ok(gdir):
+                return self._err("Choose a folder that holds Gamecast's server.js, or pick 2.0 or v1.")
+            new_ver = gamecast_label(gdir)
+        else:
+            new_ver = key
+        has_league = os.path.isfile(os.path.join(data_dir, "league.json"))
+        if self.orig_version and has_league and new_ver != self.orig_version:
+            if self.orig_version == "v1" and new_ver == "2.0":
+                ok = self.app.confirm(
+                    "Upgrade this league to 2.0?",
+                    "This league was played on Gamecast v1. Gamecast 2.0 upgrades the save when it starts "
+                    "(Season 5 and the conference split), and v1 can't read it after that.\n\n"
+                    "Back up the data folder first. Gamecast's UPDATE.txt also suggests checking a copy with  "
+                    "node server.js --check-upgrade.", yes="Switch to 2.0", no="Go back", parent=self, tone="warn")
+            else:
+                ok = self.app.confirm(
+                    f"Switch to {VERSIONS.get(new_ver, {}).get('label', new_ver)}?",
+                    f"This league was played on {VERSIONS.get(self.orig_version, {}).get('label', 'another version')}. "
+                    "Older Gamecast versions can't read newer saves, and replays only match the rules they "
+                    "were played under. Only do this with a backup of the data folder.",
+                    yes="Switch anyway", no="Go back", parent=self, tone="bad")
+            if not ok:
+                return
         self.result = {
             "name": name, "port": port, "host": host,
             "password": self.v["password"].get(),
             "data_dir": os.path.normpath(data_dir),
-            "gamecast_dir": self.v["gamecast_dir"].get().strip(),
+            "version": new_ver if new_ver in VERSIONS else "2.0",
+            "gamecast_dir": gdir,
             "api_rate": api_rate, "video_max_mb": video,
             "extra_args": self.v["extra_args"].get().strip(),
             "auto_restart": self.v["auto_restart"].get(),
@@ -1008,42 +1092,66 @@ class SettingsDialog(Dialog):
         super().__init__(app, "Settings")
         P, px = self.look.P, self.look.px
         st = app.cfg["settings"]
-        self.gc = tk.StringVar(value=st["gamecast_dir"])
+        self.dirs = {k: tk.StringVar(value=app.shared_dir(k)) for k in VERSIONS}
         self.node = tk.StringVar(value=st["node"])
         self.timeout = tk.StringVar(value=str(st["stop_timeout"]))
         self.login = tk.BooleanVar(value=os.path.exists(app.startup_file()) if IS_WIN else False)
         f = self.body
         f.columnconfigure(1, weight=1)
         bg = P["surface"]
+        r = 0
 
-        self.label(f, "Gamecast folder", 0)
-        gf = tk.Frame(f, bg=bg)
-        gf.grid(row=0, column=1, sticky="ew")
-        ttk.Entry(gf, textvariable=self.gc, width=52).pack(side="left", fill="x", expand=True)
-        Pill(gf, self.look, "Browse…", self._browse_gc, small=True).pack(side="left", padx=(px(8), 0))
-        self.label(f, "Node.js", 1)
+        tk.Label(f, text="Gamehost keeps one shared copy of each Gamecast version. Servers pick a version "
+                         "in Add / Edit.", font=self.look.f["sm"], fg=P["muted"], bg=bg
+                 ).grid(row=r, column=0, columnspan=2, sticky="w", pady=(0, px(6)))
+        r += 1
+        for k, v in VERSIONS.items():
+            self.label(f, v["label"], r)
+            gf = tk.Frame(f, bg=bg)
+            gf.grid(row=r, column=1, sticky="ew")
+            ttk.Entry(gf, textvariable=self.dirs[k], width=50).pack(side="left", fill="x", expand=True)
+            Pill(gf, self.look, "Browse…", lambda var=self.dirs[k]: self._browse(var), small=True
+                 ).pack(side="left", padx=(px(8), 0))
+            installed = app.gamecast_ok(app.shared_dir(k))
+            Pill(gf, self.look, "Update" if installed else "Install", lambda k=k: self._install(k),
+                 kind="ghost" if installed else "primary", small=True).pack(side="left", padx=(px(6), 0))
+            r += 1
+            users = [i.cfg["name"] for i in app.instances.values()
+                     if not i.cfg.get("gamecast_dir") and i.cfg.get("version", "2.0") == k]
+            state = "Installed" if installed else "Not installed"
+            used = f" · used by {', '.join(users)}" if users else " · no servers use it"
+            self.hint(f, f"{state}{used} · {v['repo']}", r, col=1, span=1)
+            r += 1
+
+        self.label(f, "Node.js", r)
         nf = tk.Frame(f, bg=bg)
-        nf.grid(row=1, column=1, sticky="ew")
+        nf.grid(row=r, column=1, sticky="ew")
         ttk.Entry(nf, textvariable=self.node).pack(side="left", fill="x", expand=True)
         Pill(nf, self.look, "Browse…", self._browse_node, small=True).pack(side="left", padx=(px(8), 0))
-        self.label(f, "Stop timeout", 2)
+        r += 1
+        self.label(f, "Stop timeout", r)
         tf = tk.Frame(f, bg=bg)
-        tf.grid(row=2, column=1, sticky="w")
+        tf.grid(row=r, column=1, sticky="w")
         ttk.Spinbox(tf, from_=2, to=300, textvariable=self.timeout, width=6).pack(side="left")
         tk.Label(tf, text="seconds to let a server save before it is force-closed", font=self.look.f["sm"],
                  fg=P["muted"], bg=bg).pack(side="left", padx=px(8))
+        r += 1
         if IS_WIN:
             Check(f, self.look, "Open Gamehost when I sign in to Windows "
                                     "(minimized; starts the servers marked to start)",
-                  self.login).grid(row=3, column=1, sticky="w", pady=(px(10), 0))
+                  self.login).grid(row=r, column=1, sticky="w", pady=(px(10), 0))
         self.add_button("Save", self._ok, kind="primary")
         self.add_button("Cancel", self.destroy)
         self.show()
 
-    def _browse_gc(self):
-        d = filedialog.askdirectory(parent=self, initialdir=self.gc.get() or APP_DIR)
+    def _browse(self, var):
+        d = filedialog.askdirectory(parent=self, initialdir=var.get() or APP_DIR)
         if d:
-            self.gc.set(os.path.normpath(d))
+            var.set(os.path.normpath(d))
+
+    def _install(self, k):
+        if self._ok():
+            self.app.update_gamecast([k])
 
     def _browse_node(self):
         p = filedialog.askopenfilename(parent=self, filetypes=[("node", "node.exe node"), ("All files", "*")])
@@ -1054,9 +1162,11 @@ class SettingsDialog(Dialog):
         try:
             timeout = max(2, int(self.timeout.get()))
         except ValueError:
-            return self.app.alert("Settings", "Stop timeout must be a number.", parent=self, tone="bad")
+            self.app.alert("Settings", "Stop timeout must be a number.", parent=self, tone="bad")
+            return False
         st = self.app.cfg["settings"]
-        st["gamecast_dir"] = os.path.normpath(self.gc.get().strip() or DEFAULT_SETTINGS["gamecast_dir"])
+        for k, v in VERSIONS.items():
+            st[v["setting"]] = os.path.normpath(self.dirs[k].get().strip() or DEFAULT_SETTINGS[v["setting"]])
         st["node"] = self.node.get().strip() or "node"
         st["stop_timeout"] = timeout
         if IS_WIN:
@@ -1064,6 +1174,8 @@ class SettingsDialog(Dialog):
         self.app.save()
         self.destroy()
         self.app.refresh_header()
+        self.app.refresh_all()
+        return True
 
 
 class TaskWindow(Dialog):
@@ -1149,8 +1261,8 @@ class ImportDialog(Dialog):
         self.own_code = tk.BooleanVar(value=True)
         self.copy_data = tk.BooleanVar(value=False)
         self.drop_shortcuts = tk.BooleanVar(value=True)
-        Check(b, self.look, "Run each league with its own Gamecast code (recommended: replays keep matching "
-                            "the rules they were played under)", self.own_code).pack(anchor="w")
+        Check(b, self.look, "Run each league from its own Gamecast folder. Turn off to use Gamehost's shared "
+                            "copies instead (v1 leagues stay on v1, 2.0 on 2.0)", self.own_code).pack(anchor="w")
         Check(b, self.look, "Copy each league into Gamehost's servers folder and leave the original untouched",
               self.copy_data).pack(anchor="w", pady=(px(6), 0))
         if IS_WIN:
@@ -1270,15 +1382,6 @@ class ImportDialog(Dialog):
         if not items:
             return
         own = self.own_code.get()
-        if not own and any(i["version"] == "v1" for i in items):
-            if not self.app.confirm(
-                    "Upgrade v1 leagues?",
-                    "Some of these leagues were made with Gamecast v1. Running them with Gamehost's shared "
-                    "copy of Gamecast 2.0 upgrades their saves on first start.\n\nGamecast's UPDATE.txt says to "
-                    "back up first and check the save with  node server.js --check-upgrade.  Keeping each "
-                    "league's own code avoids this.", yes="Use the shared copy", no="Go back", parent=self,
-                    tone="warn"):
-                return
         self.result = {"items": items, "own_code": own, "copy": self.copy_data.get(),
                        "drop_shortcuts": IS_WIN and self.drop_shortcuts.get()}
         self.cancelled = True
@@ -1483,11 +1586,12 @@ class App:
         tk.Frame(b, bg=P["border"], height=1).pack(fill="x")
         tf = tk.Frame(b, bg=P["surface"])
         tf.pack(fill="both", expand=True, padx=(0, px(2)), pady=(0, px(8)))
-        cols = ("status", "port", "host", "url", "uptime", "pid", "data")
+        cols = ("status", "version", "port", "host", "url", "uptime", "pid", "data")
         self.tree = ttk.Treeview(tf, columns=cols, selectmode="browse")
         self.tree.heading("#0", text="SERVER", anchor="w")
         self.tree.column("#0", width=px(190), stretch=False)
-        for c, t, w, stc in (("status", "STATUS", 110, False), ("port", "PORT", 70, False),
+        for c, t, w, stc in (("status", "STATUS", 110, False), ("version", "GAMECAST", 130, False),
+                             ("port", "PORT", 70, False),
                              ("host", "LISTEN ON", 100, False), ("url", "NETWORK ADDRESS", 200, False),
                              ("uptime", "UPTIME", 90, False), ("pid", "PID", 70, False),
                              ("data", "DATA FOLDER", 260, True)):
@@ -1519,6 +1623,8 @@ class App:
         self.console_title.pack(side="left")
         self.console_state = Pill(ctop, L, "Offline", kind="chip", dot="muted")
         self.console_state.pack(side="left", padx=px(12))
+        self.console_ver = Pill(ctop, L, "Gamecast 2.0", kind="chip", dot=P["accent"])
+        self.console_ver.pack(side="left")
         for key, text, cmd, kind in (
                 ("fw", "Firewall", lambda: self.with_sel(self.firewall), "ghost"),
                 ("pw", "Admin password", lambda: self.with_sel(self.show_password), "ghost"),
@@ -1616,20 +1722,14 @@ class App:
         y = self.root.winfo_rooty() + (self.root.winfo_height() - win.winfo_reqheight()) // 3
         win.geometry(f"+{max(0, x)}+{max(0, y)}")
 
-    def gamecast_version(self):
-        try:
-            with open(os.path.join(self.cfg["settings"]["gamecast_dir"], "package.json"), encoding="utf-8") as f:
-                return json.load(f).get("version")
-        except (OSError, ValueError):
-            return None
-
     def refresh_header(self):
         self.node_version = self.detect_node()
         parts = ["INTERNATIONAL FOOTBALL LEAGUE"]
-        ver = self.gamecast_version() if self.gamecast_ok() else None
-        parts.append(f"GAMECAST {ver}" if ver else ("GAMECAST READY" if self.gamecast_ok() else "GAMECAST NOT DOWNLOADED"))
+        have = [k for k in VERSIONS if self.gamecast_ok(self.shared_dir(k))]
+        parts.append("GAMECAST " + " + ".join(k.upper() for k in have) + " INSTALLED" if have
+                     else "GAMECAST NOT DOWNLOADED")
         parts.append(f"NODE {self.node_version}" if self.node_version else "NODE.JS NOT FOUND")
-        ok = self.node_version and self.gamecast_ok()
+        ok = self.node_version and (have or any(i.cfg.get("gamecast_dir") for i in self.instances.values()))
         self.crumb.config(text="   /   ".join(parts), fg=self.look.P["muted"] if ok else self.look.P["bad"])
 
     # ------------------------------------------------------------ refresh
@@ -1657,7 +1757,8 @@ class App:
                 url = f"http://{host}:{c['port']}"
             up = fmt_uptime(time.time() - inst.started_at) if inst.started_at and inst.alive else "—"
             pid = inst.proc.pid if inst.alive else "—"
-            vals = ("●  " + self.status_text(inst), c["port"], host, url, up, pid, c["data_dir"])
+            vals = ("●  " + self.status_text(inst), self.version_text(c), c["port"], host, url, up, pid,
+                    c["data_dir"])
             tags = (inst.state, "odd" if n % 2 else "even")
             if sid in existing:
                 self.tree.item(sid, text="  " + c["name"], values=vals, tags=tags)
@@ -1690,6 +1791,8 @@ class App:
             t["name"].config(text=name if len(name) <= 16 else name[:15] + "…")
             t["dot"].config(fg=P[STATE_COLOR[inst.state]])
             t["port"].config(text=f"PORT {inst.cfg['port']}  ·  {inst.cfg['host']}")
+            ver, own = self.server_version(inst.cfg)
+            t["badge"].config(text=ver.upper() + ("*" if own else ""), bg=self.version_color(ver))
             up = fmt_uptime(time.time() - inst.started_at) if inst.started_at and inst.alive else ""
             st = self.status_text(inst).upper() + (f"  {up}" if up and inst.state == "running" else "")
             t["state"].config(text=st, fg=P["live"] if inst.state == "running" else P[STATE_COLOR[inst.state]])
@@ -1713,19 +1816,23 @@ class App:
         dot.pack(side="left")
         name = tk.Label(r1, text="", font=L.f["tile"], fg=P["text"], bg=P["surface"])
         name.pack(side="left", padx=(px(4), 0))
-        port = tk.Label(inner, text="", font=L.f["xs-b"], fg=P["muted"], bg=P["surface"])
-        port.pack(anchor="w")
+        r2 = tk.Frame(inner, bg=P["surface"])
+        r2.pack(anchor="w", pady=(px(1), px(1)))
+        badge = tk.Label(r2, text="", font=L.f["xs-b"], fg=P["nav"], padx=px(4), pady=0, bd=0)
+        badge.pack(side="left", padx=(0, px(6)))
+        port = tk.Label(r2, text="", font=L.f["xs-b"], fg=P["muted"], bg=P["surface"])
+        port.pack(side="left")
         state = tk.Label(inner, text="", font=L.f["xs-b"], bg=P["surface"])
         state.pack(anchor="w")
         line = tk.Frame(fr, height=px(3), bg=P["surface"])
         line.pack(side="bottom", fill="x")
-        widgets = [fr, inner, r1, dot, name, port, state]
-        for w in widgets:
+        widgets = [fr, inner, r1, r2, dot, name, port, state]
+        for w in widgets + [badge]:
             w.bind("<Button-1>", lambda e, s=sid: self.select(s))
             w.bind("<Double-1>", lambda e, s=sid: (self.select(s), self.edit_server()))
             w.bind("<Button-3>", lambda e, s=sid: (self.select(s), self.ctx.tk_popup(e.x_root, e.y_root)))
         return {"frame": fr, "sep": sep, "bgs": widgets, "line": line, "dot": dot, "name": name,
-                "port": port, "state": state}
+                "port": port, "state": state, "badge": badge, "r2": r2}
 
     def update_buttons(self):
         inst = self.instances.get(self.selected)
@@ -1745,8 +1852,12 @@ class App:
         if has:
             self.console_state.set(text=self.status_text(inst), dot=STATE_COLOR[inst.state])
             self.console_state.pack(side="left", padx=self.look.px(12))
+            ver, _own = self.server_version(inst.cfg)
+            self.console_ver.set(text=self.version_text(inst.cfg, long=True), dot=self.version_color(ver))
+            self.console_ver.pack(side="left")
         else:
             self.console_state.pack_forget()
+            self.console_ver.pack_forget()
 
     def select(self, sid):
         if sid in self.instances:
@@ -1871,10 +1982,32 @@ class App:
                 return p
         return None
 
+    def shared_dir(self, version="2.0"):
+        """Gamehost's shared copy of a Gamecast version."""
+        v = VERSIONS.get(version, VERSIONS["2.0"])
+        return self.cfg["settings"].get(v["setting"]) or os.path.join(APP_DIR, v["folder"])
+
     def gamecast_dir(self, inst=None):
-        if inst and inst.cfg.get("gamecast_dir"):
-            return inst.cfg["gamecast_dir"]
-        return self.cfg["settings"]["gamecast_dir"]
+        cfg = inst.cfg if isinstance(inst, Instance) else inst
+        if cfg and cfg.get("gamecast_dir"):
+            return cfg["gamecast_dir"]
+        return self.shared_dir(cfg.get("version", "2.0") if cfg else "2.0")
+
+    def server_version(self, cfg):
+        """(version label, uses its own folder?) for a server config, e.g. ("v1", False)."""
+        if cfg.get("gamecast_dir"):
+            return gamecast_label(cfg["gamecast_dir"]) if self.gamecast_ok(cfg["gamecast_dir"]) else "?", True
+        return cfg.get("version", "2.0"), False
+
+    def version_color(self, ver):
+        """Badge colour: the site's blue for 2.0, trophy gold for v1."""
+        P = self.look.P
+        return {"2.0": P["accent"], "v1": P["gold"]}.get(ver, P["muted"])
+
+    def version_text(self, cfg, long=False):
+        ver, own = self.server_version(cfg)
+        name = VERSIONS[ver]["label"] if long and ver in VERSIONS else ver
+        return f"{name} · own copy" if own else name
 
     def gamecast_ok(self, d=None):
         return os.path.isfile(os.path.join(d or self.cfg["settings"]["gamecast_dir"], "server.js"))
@@ -1902,6 +2035,12 @@ class App:
         self.save()
         self.refresh_all()
         self.select(srv["id"])
+        if self.needs_install(srv):
+            self.update_gamecast([srv.get("version", "2.0")])
+
+    def needs_install(self, cfg):
+        """True if the server runs on a shared Gamecast version that isn't downloaded yet."""
+        return not cfg.get("gamecast_dir") and not self.gamecast_ok(self.gamecast_dir(cfg))
 
     def add_server(self):
         n = len(self.cfg["servers"]) + 1
@@ -1929,10 +2068,17 @@ class App:
             self.reload_log()
             changed = any(before.get(k) != inst.cfg.get(k) for k in d.result
                           if k not in ("name", "autostart", "auto_restart"))
+            missing = self.needs_install(inst.cfg)
             if changed and inst.alive and self.confirm(
                     "Restart server?", f"“{inst.cfg['name']}” is running. Restart it now to use the new settings?",
                     yes="Restart"):
-                self.restart(inst)
+                if missing:   # stop now, install, then start on the new version
+                    self.stop(inst)
+                    self.update_gamecast([inst.cfg.get("version", "2.0")], then=lambda: self.start_when_stopped(inst))
+                else:
+                    self.restart(inst)
+            elif missing:
+                self.update_gamecast([inst.cfg.get("version", "2.0")])
 
     def duplicate_server(self):
         inst = self.instances.get(self.selected)
@@ -1990,7 +2136,11 @@ class App:
             return fail("Node.js was not found. Install Node.js 18 or newer, or set its location in Settings.")
         gdir = self.gamecast_dir(inst)
         if not self.gamecast_ok(gdir):
-            return fail(f"Gamecast is not in {gdir}.\nUse “Update Gamecast”, or set the folder in Settings.")
+            if not quiet and not inst.cfg.get("gamecast_dir"):
+                self.ensure_installed(inst.cfg, then=lambda: self.start(inst))
+                return
+            label = self.version_text(inst.cfg, long=True)
+            return fail(f"{label} is not in {gdir}.\nUse “Update Gamecast”, or pick its folder in Edit.")
         c = inst.cfg
         other = next((i for i in self.instances.values() if i is not inst and i.alive
                       and i.cfg["port"] == c["port"] and hosts_overlap(i.cfg["host"], c["host"])), None)
@@ -2038,6 +2188,7 @@ class App:
                 inst.logf = None
             return fail(str(e))
         inst.state = "starting"
+        inst.run_dir = gdir
         inst.want_running = True
         inst.started_at = time.time()
         inst.exit_code = None
@@ -2074,6 +2225,12 @@ class App:
         except OSError:
             pass
         self.refresh_all()
+
+    def start_when_stopped(self, inst, tries=150):
+        if inst.alive and tries > 0:
+            self.root.after(200, lambda: self.start_when_stopped(inst, tries - 1))
+        elif inst.id in self.instances:
+            self.start(inst)
 
     def restart(self, inst):
         if inst.alive:
@@ -2281,9 +2438,10 @@ class App:
         self._maybe_offer_download()
 
     def _maybe_offer_download(self):
-        needs_shared = not self.instances or any(not i.cfg.get("gamecast_dir") for i in self.instances.values())
-        if needs_shared and not self.gamecast_ok():
-            self.first_run_prompt()
+        if not self.instances or any(self.needs_install(i.cfg) and i.cfg.get("version", "2.0") == "2.0"
+                                     for i in self.instances.values()):
+            if not self.gamecast_ok(self.shared_dir("2.0")):
+                self.first_run_prompt()
 
     def unique_name(self, base, taken):
         name, n = base, 2
@@ -2313,6 +2471,7 @@ class App:
                 port = new
             planned_ports.append((port, host))
             gdir = item["install"] if r["own_code"] and item["install"] else ""
+            ver = item["version"] if item["version"] in VERSIONS else "2.0"
             data_dir = item["data_dir"]
             if r["copy"]:
                 data_dir = self.default_data_dir(name)
@@ -2321,16 +2480,16 @@ class App:
                     data_dir = self.default_data_dir(f"{name}-{k}")
                     k += 1
             plan.append({"item": item, "name": name, "port": port, "host": host, "gamecast_dir": gdir,
-                         "data_dir": data_dir})
+                         "data_dir": data_dir, "version": ver})
             if item["running"]:
                 notes.append(f"{name}: its port was in use when Gamehost looked, so it is probably still running "
                              "outside Gamehost. Stop that copy before starting it here.")
             if item.get("service"):
                 notes.append(f"{name} is also run by the “{item['service']}” service. Turn it off with: "
                              f"sudo systemctl disable --now {item['service']}")
-            if not gdir and not self.gamecast_ok():
-                notes.append(f"{name} needs Gamehost's shared copy of Gamecast: use Update Gamecast before "
-                             "starting it.")
+            if not gdir and not self.gamecast_ok(self.shared_dir(ver)):
+                notes.append(f"{name} runs on Gamehost's shared {VERSIONS[ver]['label']}, which isn't installed "
+                             "yet. Gamehost offers to download it when you start the server.")
 
         if not r["copy"]:
             return self._finish_import(plan, r, notes)
@@ -2362,11 +2521,13 @@ class App:
                 notes.append(f"{p['name']} was not imported because copying its data failed.")
                 continue
             srv = dict(SERVER_DEFAULTS, name=p["name"], port=p["port"], host=p["host"], password="",
-                       data_dir=os.path.normpath(p["data_dir"]), gamecast_dir=p["gamecast_dir"])
+                       data_dir=os.path.normpath(p["data_dir"]), gamecast_dir=p["gamecast_dir"],
+                       version=p["version"])
             srv["id"] = self.new_id(srv["name"])
             self.cfg["servers"].append(srv)
             self.instances[srv["id"]] = Instance(srv)
-            code = f"its own Gamecast {p['item']['version']} code" if p["gamecast_dir"] else "the shared Gamecast copy"
+            code = (f"its own Gamecast {p['item']['version']} folder" if p["gamecast_dir"]
+                    else f"Gamehost's shared {VERSIONS[p['version']]['label']}")
             where = "a copy of its data" if r["copy"] else "its data where it is"
             done.append(f"•  {p['name']}: port {p['port']}, using {code} and {where}")
             if r["drop_shortcuts"]:
@@ -2400,28 +2561,59 @@ class App:
                         f"{self.cfg['settings']['gamecast_dir']}?\n\n"
                         "If you already have a copy, choose Not now and set its folder in Settings.",
                         yes="Download", no="Not now"):
-            self.update_gamecast()
+            self.update_gamecast(["2.0"])
 
-    def update_gamecast(self):
-        gdir = self.cfg["settings"]["gamecast_dir"]
-        users = [i.cfg["name"] for i in self.instances.values() if i.alive and not i.cfg.get("gamecast_dir")]
-        if users:
-            return self.alert("Stop servers first", "Stop these servers before updating Gamecast:\n\n"
-                              + "\n".join(users), tone="warn")
-        win = TaskWindow(self, "Update Gamecast")
+    def versions_in_use(self):
+        """Shared Gamecast versions that are installed or that a server needs."""
+        used = {i.cfg.get("version", "2.0") for i in self.instances.values() if not i.cfg.get("gamecast_dir")}
+        have = {k for k in VERSIONS if self.gamecast_ok(self.shared_dir(k))}
+        return [k for k in VERSIONS if k in used | have] or ["2.0"]
+
+    def update_gamecast(self, versions=None, then=None):
+        """Download or update Gamehost's shared Gamecast copies (default: every one installed or needed)."""
+        versions = versions or self.versions_in_use()
+        dirs = {k: self.shared_dir(k) for k in versions}
+        busy = [i.cfg["name"] for i in self.instances.values()
+                if i.alive and i.state != "stopping" and os.path.normcase(os.path.abspath(i.run_dir or self.gamecast_dir(i))) in
+                {os.path.normcase(os.path.abspath(d)) for d in dirs.values()}]
+        if busy:
+            return self.alert("Stop servers first", "Stop these servers before updating their Gamecast copy:\n\n"
+                              + "\n".join(busy), tone="warn")
+        names = " and ".join(VERSIONS[k]["label"] for k in versions)
+        win = TaskWindow(self, f"Install / update {names}")
 
         def out(line):
             self.call_soon(win.write, line)
 
         def job():
-            ok = False
-            try:
-                ok = self._fetch_gamecast(gdir, out)
-            except Exception as e:  # report anything to the window
-                out(f"Error: {e}")
+            ok = True
+            for k, d in dirs.items():
+                out(f"── {VERSIONS[k]['label']} ({VERSIONS[k]['repo']})")
+                try:
+                    ok = self._fetch_gamecast(d, out, VERSIONS[k]["repo"], VERSIONS[k]["size"]) and ok
+                except Exception as e:  # report anything to the window
+                    out(f"Error: {e}")
+                    ok = False
+                out("")
             self.call_soon(win.finish, ok)
             self.call_soon(self.refresh_header)
+            self.call_soon(self.refresh_all)
+            if ok and then:
+                self.call_soon(then)
         threading.Thread(target=job, daemon=True).start()
+
+    def ensure_installed(self, cfg, then=None):
+        """Offer to download the shared Gamecast version a server needs. True if it's already there."""
+        if cfg.get("gamecast_dir") or self.gamecast_ok(self.gamecast_dir(cfg)):
+            return True
+        ver = cfg.get("version", "2.0")
+        v = VERSIONS[ver]
+        if self.confirm(f"Install {v['label']}?",
+                        f"“{cfg['name']}” runs on {v['label']}, which isn't installed yet.\n\n"
+                        f"Download it ({v['size']}) from {v['repo']} into\n{self.shared_dir(ver)}?",
+                        yes="Download"):
+            self.update_gamecast([ver], then=then)
+        return False
 
     def _run(self, cmd, cwd, out):
         out("> " + " ".join(cmd))
@@ -2431,21 +2623,21 @@ class App:
             out(raw.decode("utf-8", "replace").rstrip())
         return p.wait() == 0
 
-    def _fetch_gamecast(self, gdir, out):
+    def _fetch_gamecast(self, gdir, out, repo=REPO_URL, size="about 50 MB"):
         git = shutil.which("git")
         is_repo = os.path.isdir(os.path.join(gdir, ".git"))
         if git and is_repo:
             out(f"Updating {gdir} with git…")
             return self._run([git, "pull", "--ff-only"], gdir, out)
-        if git and not os.path.exists(gdir):
-            out(f"Downloading Gamecast with git into {gdir}…")
-            os.makedirs(os.path.dirname(gdir) or ".", exist_ok=True)
-            return self._run([git, "clone", "--depth", "1", REPO_URL + ".git", gdir], None, out)
         if git and os.path.isdir(gdir) and not os.listdir(gdir):
             os.rmdir(gdir)
-            return self._run([git, "clone", "--depth", "1", REPO_URL + ".git", gdir], None, out)
+        if git and not os.path.exists(gdir):
+            out(f"Downloading with git into {gdir}…")
+            os.makedirs(os.path.dirname(gdir) or ".", exist_ok=True)
+            return self._run([git, "clone", "--depth", "1", repo + ".git", gdir], None, out)
 
-        out(f"Downloading {REPO_ZIP} (about 50 MB)…")
+        zip_url = repo + "/archive/HEAD.zip"
+        out(f"Downloading {zip_url} ({size})…")
         with tempfile.TemporaryDirectory() as tmp:
             zpath = os.path.join(tmp, "gamecast.zip")
             last = [0]
@@ -2455,7 +2647,7 @@ class App:
                 if done - last[0] >= 5 * 1048576:
                     last[0] = done
                     out(f"  {done // 1048576} MB")
-            urllib.request.urlretrieve(REPO_ZIP, zpath, hook)
+            urllib.request.urlretrieve(zip_url, zpath, hook)
             out("Extracting…")
             with zipfile.ZipFile(zpath) as z:
                 z.extractall(tmp)
@@ -2463,7 +2655,7 @@ class App:
                         if os.path.isdir(os.path.join(tmp, d)))
             os.makedirs(gdir, exist_ok=True)
             shutil.copytree(root, gdir, dirs_exist_ok=True)
-        out(f"Gamecast is in {gdir}. Data folders were not touched.")
+        out(f"Installed in {gdir}. Data folders were not touched.")
         return True
 
     # ------------------------------------------------------------ closing

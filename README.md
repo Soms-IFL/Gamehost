@@ -37,7 +37,7 @@ Gamehost is a window app, so it needs a desktop session (or `ssh -X`). On a head
 
 ### First launch
 
-On first launch Gamehost looks for Gamecast servers already on this computer and offers to import them (see below). If it still needs a copy of Gamecast, it offers to download one into `Gamecast\` next to this file, using git when it is installed or a zip from GitHub otherwise. To use a copy you already have, choose Not now and set its folder in **Settings**.
+On first launch Gamehost looks for Gamecast servers already on this computer and offers to import them (see below). If it still needs a copy of Gamecast 2.0, it offers to download one into `Gamecast\` next to this file, using git when it is installed or a zip from GitHub otherwise. To use a copy you already have, choose Not now and set its folder in **Settings**.
 
 ## Importing servers you already host
 
@@ -45,15 +45,29 @@ Click **Import** (or press Ctrl+I) to bring in leagues you set up before Gamehos
 
 Each league keeps its port, listen address, admin password and saved games:
 
-- **Its own Gamecast code** (on by default): the league keeps running on the Gamecast version it was played on, so replays still match their results. Turn this off to run it on Gamehost's shared copy instead. For a v1 league, that upgrades its save on first start, so Gamehost asks you to confirm and points you to Gamecast's `UPDATE.txt`.
+- **Its own Gamecast folder** (on by default): the league keeps running on the exact code it was played on, so replays still match their results. Turn this off to use Gamehost's shared copies instead: v1 leagues go on the shared v1 copy and 2.0 leagues on the shared 2.0 copy, so nothing gets upgraded.
 - **Copy into Gamehost** (off by default): copies the data folder into `servers\` and leaves the original untouched. Otherwise Gamehost uses the data folder where it is.
 - **Start-at-login shortcuts** (Windows): moves the shortcut that Gamecast's setup made into `removed-startup-shortcuts\`, so the league doesn't also start outside Gamehost. Move it back to restore it.
 - **Port clashes:** if another Gamehost server already uses the port, the imported league gets the next free one, and Gamehost tells you so you can update port forwards.
 - **Already running:** a league whose port is in use is probably still running outside Gamehost. Stop it before starting it from Gamehost. On Linux, Gamehost also reads the `ifl` systemd service (including `IFL_DATA_DIR` and `PORT`) and gives you the command to turn it off.
 
+## Gamecast versions
+
+Gamehost can run two versions of Gamecast, each from its own shared copy:
+
+| Version | What it is | Shared copy | Badge |
+| --- | --- | --- | --- |
+| **Gamecast 2.0** | Season 5, the conference split, 3D Gamecast (latest) — [Soms-IFL/Gamecast](https://github.com/Soms-IFL/Gamecast) | `Gamecast\` | blue **2.0** |
+| **Gamecast v1** | The original twelve-club league, archived — [Soms-IFL/v1](https://github.com/Soms-IFL/v1) | `Gamecast-v1\` | gold **V1** |
+
+- **Pick a version** for each server in **Add server** or **Edit**. The third choice, "a specific Gamecast folder", runs a server from any other copy, such as an imported install. Gamehost detects which version that folder is.
+- **Installing:** a version is downloaded the first time a server needs it: when you save the server, or when you start it. You can also install or update either version from **Settings**. **Update Gamecast** updates every copy that's installed or in use. A copy can't be updated while a server is running from it.
+- **Labels:** each server's version shows in the table's **Gamecast** column, as a badge on its ticker tile, and as a chip in the console header. A server that runs from its own folder is marked "own copy" in the table and with a `*` on its badge. The header line lists the installed versions.
+- **Switching** an existing league between versions asks you to confirm. Moving a v1 league to 2.0 upgrades its save, and v1 can't read it after that, so back up first; Gamecast's `UPDATE.txt` explains how to check a save with `node server.js --check-upgrade`. Moving a league to an older version isn't supported by Gamecast.
+
 ## What it does
 
-- **Several servers at once.** Each server has its own name, port, listen address, admin password and data folder. All of them run from one shared copy of Gamecast, or a server can use a different copy (for a different version).
+- **Several servers at once.** Each server has its own name, port, listen address, admin password, data folder and Gamecast version (2.0 or v1).
 - **Ports.** Gamehost won't save two servers on the same port, and before starting a server it checks that no other program is using the port. **Find a free port** picks the next open one.
 - **Start, stop, restart**, one server or all of them. Stopping asks Gamecast to save the league first and only force-closes it after the stop timeout (15 s by default, set in Settings).
 - **Crash recovery.** A server that exits unexpectedly is restarted after 3 seconds. Gamehost gives up after 5 crashes within 2 minutes.
@@ -76,7 +90,7 @@ The window is styled after the Gamecast site: its navy dark theme, Inter and Bar
 | `gamehost.json` | Your servers and settings (created on first save) |
 | `servers\<name>\data\` | Default data folder for each server (league, config.json, videos) |
 | `logs\` | Console logs |
-| `Gamecast\` | The downloaded Gamecast code |
+| `Gamecast\` / `Gamecast-v1\` | The downloaded Gamecast 2.0 / v1 code |
 
 **Download / update Gamecast** only replaces the code. The data folders sit outside `Gamecast\`, so leagues are not touched. Read Gamecast's `UPDATE.txt` before updating an existing league to a new major version.
 
