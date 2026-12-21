@@ -201,10 +201,46 @@ def port_in_use(port, host="0.0.0.0"):
         with socket.socket(fam, socket.SOCK_STREAM) as s:
             if IS_WIN:
                 s.setsockopt(socket.SOL_SOCKET, getattr(socket, "SO_EXCLUSIVEADDRUSE", -5), 1)
+            else:
+                # Node listens with SO_REUSEADDR, so a port whose last server just stopped (its old
+                # connections still in TIME_WAIT) is free to it. Without this the test bind fails
+                # for a minute or more after every stop on Linux and macOS.
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             s.bind((bind_host, port))
     except OSError:
         return True
     return False
+
+
+_FIREWALL = []
+
+
+def linux_firewall():
+    """'ufw' or 'firewalld' if one is running on this Linux PC (they block other devices by default)."""
+    if IS_WIN or sys.platform == "darwin":
+        return None
+    if not _FIREWALL:
+        name = None
+        for unit in ("ufw", "firewalld"):
+            try:
+                r = subprocess.run(["systemctl", "is-active", unit], capture_output=True, text=True, timeout=3)
+                if r.stdout.strip() == "active":
+                    name = unit
+                    break
+            except (OSError, subprocess.SubprocessError):
+                break
+        _FIREWALL.append(name)
+    return _FIREWALL[0]
+
+
+def firewall_hint(port):
+    fw = linux_firewall()
+    if fw == "ufw":
+        return f"ufw is on, so other devices can't reach this server until you allow it:  sudo ufw allow {port}/tcp"
+    if fw == "firewalld":
+        return ("firewalld is on, so other devices can't reach this server until you allow it:  "
+                f"sudo firewall-cmd --permanent --add-port={port}/tcp && sudo firewall-cmd --reload")
+    return None
 
 
 def fmt_uptime(seconds):
@@ -2726,6 +2762,10 @@ class App:
                     self.append_log(inst, payload)
                     if inst.state == "starting" and "is live on" in payload:
                         inst.state = "running"
+                        if inst.cfg["host"] in ANY_HOSTS:
+                            hint = firewall_hint(inst.cfg["port"])
+                            if hint:
+                                self.meta(inst, hint)
                         self.refresh_all()
                 else:
                     self.on_exit(inst, payload)
