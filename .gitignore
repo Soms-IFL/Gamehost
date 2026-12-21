@@ -1,0 +1,11 @@
+# Downloaded Gamecast code (Gamehost fetches it on first launch)
+Gamecast/
+
+# Per-install state: your servers, leagues and logs
+gamehost.json
+gamehost.json.tmp
+servers/
+logs/
+
+__pycache__/
+*.pyc
