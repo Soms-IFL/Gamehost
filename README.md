@@ -39,6 +39,18 @@ Gamehost is a window app, so it needs a desktop session (or `ssh -X`). On a head
 
 On first launch Gamehost looks for Gamecast servers already on this computer and offers to import them (see below). If it still needs a copy of Gamecast 2.0, it offers to download one into `Gamecast\` next to this file, using git when it is installed or a zip from GitHub otherwise. To use a copy you already have, choose Not now and set its folder in **Settings**.
 
+## Updating Gamehost
+
+Gamehost checks [its releases on GitHub](https://github.com/Soms-IFL/Gamehost/releases) when it opens and every 12 hours. When a newer version is out, a banner shows under the top bar:
+
+- **Update now** downloads the release, checks it against the SHA-256 checksum GitHub publishes, and replaces Gamehost's own files. Your servers, leagues, settings, logs and Gamecast copies are never touched. The files it replaces are backed up to `backups\gamehost-<old version>\`. Then Gamehost offers to restart, and starts again any servers that were running.
+- **What's new** opens the release notes.
+- **Skip this version** stops the banner for that release; **✕** hides it until next time.
+
+Turn automatic checks off, or check right away, in **Settings → Updates**. Updates are only ever downloaded from GitHub. If Gamehost runs from a git checkout, it doesn't update itself; use `git pull` instead.
+
+Gamehost 1.0 and 1.1 have no updater, so download 1.2 or newer from the releases page once; it updates itself from then on.
+
 ## Importing servers you already host
 
 Click **Import** (or press Ctrl+I) to bring in leagues you set up before Gamehost, for example with Gamecast's `setup.bat` / `setup.sh`. Gamehost searches your home folder for Gamecast installs (v1 or 2.0) and for stand-alone data folders. To search somewhere else, such as another drive or `/opt`, use **Choose folder…**.

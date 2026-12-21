@@ -28,6 +28,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 import webbrowser
 import zipfile
@@ -36,6 +37,13 @@ import tkinter.font as tkfont
 from tkinter import ttk, filedialog
 
 APP_NAME = "IFL Gamehost"
+APP_VERSION = "1.2.0"
+APP_REPO = "Soms-IFL/Gamehost"
+UPDATE_API = f"https://api.github.com/repos/{APP_REPO}/releases/latest"
+# Updates are only downloaded from GitHub (release files redirect to its download hosts).
+UPDATE_HOSTS = {"github.com", "api.github.com", "codeload.github.com", "objects.githubusercontent.com",
+                "release-assets.githubusercontent.com"}
+UPDATE_EVERY = 12 * 3600
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 ASSET_DIR = os.path.join(APP_DIR, "assets")
 CONFIG_FILE = os.path.join(APP_DIR, "gamehost.json")
@@ -65,6 +73,9 @@ DEFAULT_SETTINGS = {
     "node": "node",
     "stop_timeout": 15,
     "theme": "dark",
+    "check_updates": True,
+    "skip_version": "",
+    "last_update_check": 0,
 }
 
 SERVER_DEFAULTS = {
@@ -440,6 +451,142 @@ def folder_size(path):
             except OSError:
                 pass
     return total
+
+
+# ---------------------------------------------------------------- Gamehost updates
+
+def parse_version(text):
+    """'v1.2.0' -> (1, 2, 0); None if it isn't a version."""
+    m = re.match(r"\s*v?(\d+)\.(\d+)(?:\.(\d+))?", text or "")
+    return tuple(int(x or 0) for x in m.groups()) if m else None
+
+
+def _check_host(url):
+    host = urllib.parse.urlsplit(url).hostname or ""
+    if host not in UPDATE_HOSTS:
+        raise ValueError(f"refusing to download from {host or url}")
+
+
+def http_open(url, timeout=20, accept=None):
+    _check_host(url)
+    req = urllib.request.Request(url, headers={"User-Agent": f"IFL-Gamehost/{APP_VERSION}",
+                                               "Accept": accept or "*/*"})
+    resp = urllib.request.urlopen(req, timeout=timeout)
+    _check_host(resp.geturl())          # after any redirects
+    return resp
+
+
+def fetch_latest_release():
+    """The newest published Gamehost release on GitHub."""
+    with http_open(UPDATE_API, timeout=10, accept="application/vnd.github+json") as r:
+        data = json.load(r)
+    asset = next((a for a in data.get("assets", []) if a.get("name", "").lower().endswith(".zip")), None)
+    return {
+        "tag": data.get("tag_name", ""),
+        "version": parse_version(data.get("tag_name", "")),
+        "name": data.get("name") or data.get("tag_name", ""),
+        "url": data.get("html_url", f"https://github.com/{APP_REPO}/releases"),
+        "notes": data.get("body") or "",
+        "published": (data.get("published_at") or "")[:10],
+        "asset_url": asset["browser_download_url"] if asset else data.get("zipball_url"),
+        "asset_name": asset["name"] if asset else "source.zip",
+        "digest": (asset or {}).get("digest") or "",
+    }
+
+
+def version_str(v):
+    return ".".join(str(x) for x in v) if v else "?"
+
+
+def install_update(info, app_dir, out):
+    """Download the release zip, check it, back up the files it replaces, and unpack it over app_dir.
+
+    Only files that are in the release are written; gamehost.json, servers/, logs/ and the
+    Gamecast copies are never in a release, so they are left alone."""
+    import hashlib
+    with tempfile.TemporaryDirectory() as tmp:
+        zpath = os.path.join(tmp, "update.zip")
+        out(f"Downloading {info['asset_name']}…")
+        h = hashlib.sha256()
+        with http_open(info["asset_url"], timeout=60) as r, open(zpath, "wb") as f:
+            while True:
+                chunk = r.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+                f.write(chunk)
+        algo, _, want = info.get("digest", "").partition(":")
+        if algo == "sha256":
+            if h.hexdigest() != want.lower():
+                raise ValueError("the download doesn't match the checksum GitHub published for it")
+            out("Checksum matches the one GitHub published.")
+        with zipfile.ZipFile(zpath) as z:
+            names = [n for n in z.namelist() if not n.endswith("/")]
+            app_file = next((n for n in names if n.endswith("gamehost.pyw") and n.count("/") <= 1), None)
+            if not app_file:
+                raise ValueError("this download doesn't contain Gamehost")
+            prefix = app_file[:-len("gamehost.pyw")]
+            files = []
+            for info_z in z.infolist():
+                n = info_z.filename
+                if n.endswith("/") or not n.startswith(prefix):
+                    continue
+                rel = n[len(prefix):]
+                parts = rel.split("/")
+                if not rel or ".." in parts or os.path.isabs(rel) or ":" in rel:
+                    raise ValueError(f"unsafe path in the download: {n}")
+                files.append((info_z, rel))
+            backup = os.path.join(app_dir, "backups", f"gamehost-{APP_VERSION}")
+            out(f"Backing up the current files to {backup}")
+            for _zi, rel in files:
+                cur = os.path.join(app_dir, *rel.split("/"))
+                if os.path.isfile(cur):
+                    dst = os.path.join(backup, *rel.split("/"))
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    shutil.copy2(cur, dst)
+            changed = pending = 0
+            for zi, rel in files:
+                dst = os.path.join(app_dir, *rel.split("/"))
+                data = z.read(zi)
+                try:
+                    with open(dst, "rb") as f:
+                        if f.read() == data:
+                            continue            # unchanged
+                except OSError:
+                    pass
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                tmp_dst = dst + ".new"
+                with open(tmp_dst, "wb") as f:
+                    f.write(data)
+                mode = (zi.external_attr >> 16) & 0o777
+                if mode and not IS_WIN:
+                    os.chmod(tmp_dst, mode)
+                try:
+                    os.replace(tmp_dst, dst)
+                    changed += 1
+                except PermissionError:
+                    pending += 1                # in use (a loaded font); swapped in at the next start
+            out(f"Updated {changed} file{'s' if changed != 1 else ''}"
+                + (f"; {pending} more will be swapped in when Gamehost restarts." if pending else "."))
+    return True
+
+
+def apply_pending_updates(app_dir):
+    """Finish an update: move files that were in use (left as *.new) into place. Runs before fonts load."""
+    for dirpath, dirs, files in os.walk(app_dir):
+        dirs[:] = [d for d in dirs if d not in ("Gamecast", "Gamecast-v1", "servers", "logs", "backups", ".git",
+                                                 "node_modules")]
+        for f in files:
+            if f.endswith(".new"):
+                p = os.path.join(dirpath, f)
+                try:
+                    os.replace(p, p[:-4])
+                except OSError:
+                    pass
+
+
+def resume_file():
+    return os.path.join(APP_DIR, ".resume.json")
 
 
 # ---------------------------------------------------------------- server process
@@ -1136,6 +1283,18 @@ class SettingsDialog(Dialog):
         tk.Label(tf, text="seconds to let a server save before it is force-closed", font=self.look.f["sm"],
                  fg=P["muted"], bg=bg).pack(side="left", padx=px(8))
         r += 1
+        self.label(f, "Updates", r)
+        uf = tk.Frame(f, bg=bg)
+        uf.grid(row=r, column=1, sticky="ew")
+        self.check_updates = tk.BooleanVar(value=st.get("check_updates", True))
+        Check(uf, self.look, "Check for new Gamehost releases", self.check_updates).pack(side="left")
+        Pill(uf, self.look, "Check now", self._check_now, small=True).pack(side="right")
+        r += 1
+        last = st.get("last_update_check") or 0
+        when = time.strftime("%d %b %Y %H:%M", time.localtime(last)) if last else "never"
+        self.hint(f, f"You have Gamehost {APP_VERSION} · last checked {when} · github.com/{APP_REPO}/releases",
+                  r, col=1, span=1)
+        r += 1
         if IS_WIN:
             Check(f, self.look, "Open Gamehost when I sign in to Windows "
                                     "(minimized; starts the servers marked to start)",
@@ -1153,6 +1312,10 @@ class SettingsDialog(Dialog):
         if self._ok():
             self.app.update_gamecast([k])
 
+    def _check_now(self):
+        if self._ok():
+            self.app.check_updates(manual=True)
+
     def _browse_node(self):
         p = filedialog.askopenfilename(parent=self, filetypes=[("node", "node.exe node"), ("All files", "*")])
         if p:
@@ -1169,6 +1332,7 @@ class SettingsDialog(Dialog):
             st[v["setting"]] = os.path.normpath(self.dirs[k].get().strip() or DEFAULT_SETTINGS[v["setting"]])
         st["node"] = self.node.get().strip() or "node"
         st["stop_timeout"] = timeout
+        st["check_updates"] = bool(self.check_updates.get())
         if IS_WIN:
             self.app.set_login_start(self.login.get())
         self.app.save()
@@ -1401,6 +1565,8 @@ class App:
         self.autoscroll = tk.BooleanVar(value=True)
         self.closing = False
         self.node_version = None
+        self.update_info = None         # a newer release, once found
+        self._checking = False
         self._ips = lan_ips()
         os.makedirs(LOG_DIR, exist_ok=True)
 
@@ -1428,7 +1594,10 @@ class App:
         for inst in self.instances.values():
             if inst.cfg.get("autostart") and self.gamecast_ok(self.gamecast_dir(inst)):
                 self.start(inst, quiet=True)
+        self.resume_after_restart()
         root.after(400, self.startup_checks)
+        if self.cfg['settings'].get('check_updates', True):
+            root.after(3000, lambda: self.check_updates(manual=False))
         if self.instances:
             self.select(next(iter(self.instances)))
 
@@ -1505,6 +1674,7 @@ class App:
         nav.pack(fill="x")
         nav.pack_propagate(False)
         tk.Frame(self.root, bg=P["nav-line"], height=1).pack(fill="x")
+        self.banner = tk.Frame(self.root, bg=P["surface-2"])   # "update available", packed when needed
         brand = tk.Frame(nav, bg=P["nav"], cursor="hand2")
         brand.pack(side="left", padx=(px(16), px(18)))
         crest = L.crest(px(44))
@@ -1539,6 +1709,8 @@ class App:
         self.ticker.pack(fill="x")
         self.ticker.pack_propagate(False)
         tk.Frame(self.root, bg=P["border"], height=1).pack(fill="x")
+        if self.update_info:
+            self.show_banner()
         tk.Label(self.ticker, text="SERVERS", font=L.f["xs-b"], fg=P["text"], bg=P["surface"]
                  ).pack(side="left", padx=(px(16), px(12)))
         self.ticker_row = tk.Frame(self.ticker, bg=P["surface"])
@@ -1724,7 +1896,7 @@ class App:
 
     def refresh_header(self):
         self.node_version = self.detect_node()
-        parts = ["INTERNATIONAL FOOTBALL LEAGUE"]
+        parts = ["INTERNATIONAL FOOTBALL LEAGUE", f"GAMEHOST {APP_VERSION}"]
         have = [k for k in VERSIONS if self.gamecast_ok(self.shared_dir(k))]
         parts.append("GAMECAST " + " + ".join(k.upper() for k in have) + " INSTALLED" if have
                      else "GAMECAST NOT DOWNLOADED")
@@ -2310,6 +2482,9 @@ class App:
 
     def tick(self):
         now = time.time()
+        st = self.cfg['settings']
+        if st.get('check_updates', True) and now - st.get('last_update_check', 0) > UPDATE_EVERY:
+            self.check_updates(manual=False)
         for inst in self.instances.values():
             if inst.state == "stopping" and inst.alive and inst.stop_deadline and now > inst.stop_deadline:
                 self.meta(inst, "Did not stop in time; force-closing it.")
@@ -2673,9 +2848,9 @@ class App:
         else:
             self.root.destroy()
 
-    def _wait_then_exit(self, deadline):
+    def _wait_then_exit(self, deadline, then=None):
         if any(i.alive for i in self.instances.values()) and time.time() < deadline:
-            self.root.after(200, lambda: self._wait_then_exit(deadline))
+            self.root.after(200, lambda: self._wait_then_exit(deadline, then))
             return
         for inst in self.instances.values():
             if inst.alive:
@@ -2683,7 +2858,166 @@ class App:
                     inst.proc.kill()
                 except OSError:
                     pass
+        if then:
+            then()
         self.root.destroy()
+
+    # ------------------------------------------------------------ Gamehost updates
+    def check_updates(self, manual=False):
+        """Ask GitHub for the newest Gamehost release (in the background)."""
+        if self._checking:
+            return
+        self._checking = True
+        self.cfg["settings"]["last_update_check"] = time.time()
+
+        def job():
+            info, err = None, None
+            try:
+                info = fetch_latest_release()
+            except Exception as e:     # offline, rate-limited, …
+                err = e
+            self.call_soon(self._update_checked, info, err, manual)
+        threading.Thread(target=job, daemon=True).start()
+
+    def _update_checked(self, info, err, manual):
+        self._checking = False
+        self.save()
+        if err or not info or not info["version"]:
+            if manual:
+                self.alert("Couldn't check for updates", f"GitHub didn't answer: {err or 'no release found'}",
+                           tone="warn")
+            return
+        newer = info["version"] > parse_version(APP_VERSION)
+        if newer and (manual or info["tag"] != self.cfg["settings"].get("skip_version")):
+            self.update_info = info
+            self.show_banner()
+        elif manual:
+            self.alert("Gamehost is up to date", f"You have Gamehost {APP_VERSION}, the newest release.",
+                       tone="good")
+
+    def show_banner(self):
+        info = self.update_info
+        if not info:
+            return
+        L, P, px = self.look, self.look.P, self.look.px
+        b = self.banner
+        for w in b.winfo_children():
+            w.destroy()
+        bg = P["surface-2"]
+        b.config(bg=bg)
+        tk.Frame(b, bg=P["accent"], width=px(4)).pack(side="left", fill="y")
+        inner = tk.Frame(b, bg=bg)
+        inner.pack(side="left", fill="x", expand=True, padx=px(14), pady=px(8))
+        Pill(inner, L, "Update available", kind="chip", dot="accent", bg=bg).pack(side="left")
+        tk.Label(inner, text=f"Gamehost {version_str(info['version'])}", font=L.f["ui-b"], fg=P["text"], bg=bg
+                 ).pack(side="left", padx=(px(12), px(6)))
+        when = f" · released {info['published']}" if info["published"] else ""
+        tk.Label(inner, text=f"is out. You have {APP_VERSION}{when}.", font=L.f["ui"], fg=P["text-2"], bg=bg
+                 ).pack(side="left")
+        close = tk.Label(inner, text="✕", font=L.f["ui-b"], fg=P["muted"], bg=bg, cursor="hand2", padx=px(6))
+        close.pack(side="right")
+        close.bind("<Button-1>", lambda e: self.hide_banner())
+        self._link(inner, "Skip this version", self.skip_update).pack(side="right", padx=px(12))
+        Pill(inner, L, "What's new", lambda: webbrowser.open(info["url"]), small=True, bg=bg
+             ).pack(side="right", padx=(px(6), 0))
+        Pill(inner, L, "Update now", self.update_now, kind="primary", small=True, bg=bg).pack(side="right")
+        tk.Frame(b, bg=P["border"], height=1).place(relx=0, rely=1.0, relwidth=1, anchor="sw")
+        if not b.winfo_ismapped():
+            b.pack(fill="x", before=self.ticker)
+
+    def hide_banner(self):
+        self.banner.pack_forget()
+
+    def skip_update(self):
+        if self.update_info:
+            self.cfg["settings"]["skip_version"] = self.update_info["tag"]
+            self.save()
+        self.update_info = None
+        self.hide_banner()
+
+    def update_now(self):
+        info = self.update_info
+        if not info:
+            return
+        if os.path.isdir(os.path.join(APP_DIR, ".git")):
+            if self.confirm("Update with git",
+                            "This copy of Gamehost is a git checkout, so it isn't updated in place. Run "
+                            "git pull in its folder instead.\n\nOpen the release page?", yes="Open release page"):
+                webbrowser.open(info["url"])
+            return
+        if not info.get("asset_url"):
+            return webbrowser.open(info["url"])
+        if not self.confirm(f"Update to Gamehost {version_str(info['version'])}?",
+                            "Gamehost downloads the release from GitHub, checks it, and replaces its own files. "
+                            "Your servers, leagues, settings and logs are kept, and the old files are backed up "
+                            "in backups\\.\n\nRunning servers keep running until Gamehost restarts.",
+                            yes="Update"):
+            return
+        win = TaskWindow(self, "Update Gamehost")
+
+        def out(line):
+            self.call_soon(win.write, line)
+
+        def job():
+            ok = False
+            try:
+                ok = install_update(info, APP_DIR, out)
+            except Exception as e:
+                out(f"Update failed: {e}\nNothing was changed that can't be restored from backups\\.")
+            self.call_soon(win.finish, ok)
+            if ok:
+                self.call_soon(self._updated, win, info)
+        threading.Thread(target=job, daemon=True).start()
+
+    def _updated(self, win, info):
+        self.update_info = None
+        self.hide_banner()
+        running = [i for i in self.instances.values() if i.alive]
+        extra = (f"\n\n{len(running)} running server(s) stop for a moment and start again." if running else "")
+        if self.confirm("Restart Gamehost?",
+                        f"Gamehost {version_str(info['version'])} is installed. Restart now to use it?{extra}",
+                        yes="Restart now", no="Later", parent=win):
+            win.destroy()
+            self.restart_app()
+
+    def restart_app(self):
+        """Close Gamehost and open it again, starting the servers that were running."""
+        running = [i.id for i in self.instances.values() if i.alive or i.state in ("starting", "restarting")]
+        try:
+            with open(resume_file(), "w", encoding="utf-8") as f:
+                json.dump({"servers": running, "time": time.time()}, f)
+        except OSError:
+            pass
+        exe = sys.executable
+        if IS_WIN:
+            pyw = os.path.join(os.path.dirname(exe), "pythonw.exe")
+            exe = pyw if os.path.exists(pyw) else exe
+        cmd = [exe, os.path.join(APP_DIR, "gamehost.pyw")]
+
+        def relaunch():
+            flags = (0x00000008 | NEW_GROUP) if IS_WIN else 0     # DETACHED_PROCESS
+            subprocess.Popen(cmd, cwd=APP_DIR, close_fds=True, creationflags=flags,
+                             start_new_session=not IS_WIN)
+        self.closing = True
+        self.stop_all()
+        self.root.title(f"{APP_NAME} — restarting…")
+        self._wait_then_exit(time.time() + self.cfg["settings"]["stop_timeout"] + 3, then=relaunch)
+
+    def resume_after_restart(self):
+        """Start the servers that were running before an update restart."""
+        path = resume_file()
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            os.remove(path)
+        except (OSError, ValueError):
+            return
+        if time.time() - data.get("time", 0) > 600:
+            return
+        for sid in data.get("servers", []):
+            inst = self.instances.get(sid)
+            if inst and not inst.alive:
+                self.start(inst, quiet=True)
 
 
 def main():
@@ -2696,6 +3030,7 @@ def main():
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("IFL.Gamehost")
         except (AttributeError, OSError):
             pass
+    apply_pending_updates(APP_DIR)
     load_private_fonts()
     root = tk.Tk()
     App(root, minimized="--minimized" in sys.argv)
