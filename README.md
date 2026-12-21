@@ -37,7 +37,7 @@ Gamehost is a window app, so it needs a desktop session (or `ssh -X`). On a head
 
 ### First launch
 
-On first launch Gamehost looks for Gamecast servers already on this computer and offers to import them (see below). If it still needs a copy of Gamecast 2.0, it offers to download one into `Gamecast\` next to this file, using git when it is installed or a zip from GitHub otherwise. To use a copy you already have, choose Not now and set its folder in **Settings**.
+On first launch Gamehost looks for Gamecast servers already on this computer and offers to import them (see below). If it still needs a copy of Gamecast 2.0, it offers to download one into `Gamecast\` next to this file, from GitHub or [EZject](https://ezject.colebolebole.site/IFL/Gamecast), whichever you pick. It uses git when it is installed and a zip otherwise. To use a copy you already have, choose Not now and set its folder in **Settings**.
 
 ## Running in the background (Windows)
 
@@ -86,11 +86,12 @@ Gamehost can run two versions of Gamecast, each from its own shared copy:
 
 | Version | What it is | Shared copy | Badge |
 | --- | --- | --- | --- |
-| **Gamecast 2.0** | Season 5, the conference split, 3D Gamecast (latest) — [Soms-IFL/Gamecast](https://github.com/Soms-IFL/Gamecast) | `Gamecast\` | blue **2.0** |
-| **Gamecast v1** | The original twelve-club league, archived — [Soms-IFL/v1](https://github.com/Soms-IFL/v1) | `Gamecast-v1\` | gold **V1** |
+| **Gamecast 2.0** | Season 5, the conference split, 3D Gamecast (latest) — [GitHub](https://github.com/Soms-IFL/Gamecast) or [EZject](https://ezject.colebolebole.site/IFL/Gamecast) | `Gamecast\` | blue **2.0** |
+| **Gamecast v1** | The original twelve-club league, archived — [GitHub](https://github.com/Soms-IFL/v1) or [EZject](https://ezject.colebolebole.site/IFL/v1) | `Gamecast-v1\` | gold **V1** |
 
 - **Pick a version** for each server in **Add server** or **Edit**. The third choice, "a specific Gamecast folder", runs a server from any other copy, such as an imported install. Gamehost detects which version that folder is.
 - **Installing:** a version is downloaded the first time a server needs it: when you save the server, or when you start it. You can also install or update either version from **Settings**. **Update Gamecast** updates every copy that's installed or in use. A copy can't be updated while a server is running from it.
+- **Download source:** Gamecast can come from GitHub or EZject, which host the same files. Pick one when Gamehost offers to download, or in **Settings → Download from**; Gamehost remembers it for installs and updates. A git copy from either site switches to the one you picked at its next update; a copy cloned from anywhere else keeps its own remote. Gamehost's own updates always come from GitHub.
 - **Labels:** each server's version shows in the table's **Gamecast** column, as a badge on its ticker tile, and as a chip in the console header. A server that runs from its own folder is marked "own copy" in the table and with a `*` on its badge. The header line lists the installed versions.
 - **Switching** an existing league between versions asks you to confirm. Moving a v1 league to 2.0 upgrades its save, and v1 can't read it after that, so back up first; Gamecast's `UPDATE.txt` explains how to check a save with `node server.js --check-upgrade`. Moving a league to an older version isn't supported by Gamecast.
 

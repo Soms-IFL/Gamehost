@@ -50,17 +50,29 @@ CONFIG_FILE = os.path.join(APP_DIR, "gamehost.json")
 SHIM_FILE = os.path.join(APP_DIR, "gamehost_shim.js")
 LOG_DIR = os.path.join(APP_DIR, "logs")
 REPO_URL = "https://github.com/Soms-IFL/Gamecast"
-REPO_ZIP = REPO_URL + "/archive/HEAD.zip"
+
+# Where Gamecast can be downloaded from. Both sites host the same repositories.
+SOURCES = {
+    "github": {"label": "GitHub", "base": "https://github.com/Soms-IFL"},
+    "ezject": {"label": "EZject", "base": "https://ezject.colebolebole.site/IFL"},
+}
 
 # Gamecast versions Gamehost can install. Each has its own shared copy (settings key) and repo.
 VERSIONS = {
     "2.0": {"label": "Gamecast 2.0", "about": "Season 5, two conferences, 3D Gamecast (latest)",
-            "repo": "https://github.com/Soms-IFL/Gamecast", "setting": "gamecast_dir", "folder": "Gamecast",
+            "repo": "Gamecast", "setting": "gamecast_dir", "folder": "Gamecast",
             "size": "about 50 MB"},
     "v1": {"label": "Gamecast v1", "about": "the original twelve-club league (archived, no longer updated)",
-           "repo": "https://github.com/Soms-IFL/v1", "setting": "gamecast_v1_dir", "folder": "Gamecast-v1",
+           "repo": "v1", "setting": "gamecast_v1_dir", "folder": "Gamecast-v1",
            "size": "a few MB"},
 }
+
+
+def repo_url(version, source):
+    """The web address of a Gamecast version's repository on a download source."""
+    return f"{SOURCES.get(source, SOURCES['github'])['base']}/{VERSIONS[version]['repo']}"
+
+
 IS_WIN = os.name == "nt"
 NO_WINDOW = 0x08000000 if IS_WIN else 0           # CREATE_NO_WINDOW
 NEW_GROUP = 0x00000200 if IS_WIN else 0           # CREATE_NEW_PROCESS_GROUP
@@ -70,6 +82,7 @@ ANY_HOSTS = ("", "0.0.0.0", "::")
 DEFAULT_SETTINGS = {
     "gamecast_dir": os.path.join(APP_DIR, "Gamecast"),
     "gamecast_v1_dir": os.path.join(APP_DIR, "Gamecast-v1"),
+    "source": "github",            # where Gamecast is downloaded from (a SOURCES key)
     "node": "node",
     "stop_timeout": 15,
     "theme": "dark",
@@ -1167,7 +1180,7 @@ class ServerDialog(Dialog):
                 note, color = f"Installed in {shared}", P["muted"]
             else:
                 note, color = (f"Not installed yet. Gamehost downloads it ({VERSIONS[key]['size']}) from "
-                               f"{VERSIONS[key]['repo']} when you save."), P["warn"]
+                               f"{self.app.repo_url(key)} when you save."), P["warn"]
         self.version_note.config(text=note, fg=color)
 
     def _name_changed(self, *a):
@@ -1278,6 +1291,7 @@ class SettingsDialog(Dialog):
         P, px = self.look.P, self.look.px
         st = app.cfg["settings"]
         self.dirs = {k: tk.StringVar(value=app.shared_dir(k)) for k in VERSIONS}
+        self.source = tk.StringVar(value=SOURCES[app.source()]["label"])
         self.node = tk.StringVar(value=st["node"])
         self.timeout = tk.StringVar(value=str(st["stop_timeout"]))
         self.login = tk.BooleanVar(value=os.path.exists(app.startup_file()) if IS_WIN else False)
@@ -1305,8 +1319,22 @@ class SettingsDialog(Dialog):
                      if not i.cfg.get("gamecast_dir") and i.cfg.get("version", "2.0") == k]
             state = "Installed" if installed else "Not installed"
             used = f" · used by {', '.join(users)}" if users else " · no servers use it"
-            self.hint(f, f"{state}{used} · {v['repo']}", r, col=1, span=1)
+            self.hint(f, f"{state}{used}", r, col=1, span=1)
             r += 1
+
+        self.label(f, "Download from", r)
+        ttk.Combobox(f, textvariable=self.source, state="readonly", width=18,
+                     values=[s["label"] for s in SOURCES.values()]).grid(row=r, column=1, sticky="w")
+        r += 1
+        src_hint = tk.Label(f, font=self.look.f["sm"], fg=P["muted"], bg=bg, justify="left")
+        src_hint.grid(row=r, column=1, sticky="w", pady=(0, px(4)))
+
+        def show_source(*a):
+            base = SOURCES[self._selected_source()]["base"].split("://")[1]
+            src_hint.config(text=f"Gamecast installs and updates come from {base}")
+        self.source.trace_add("write", show_source)
+        show_source()
+        r += 1
 
         self.label(f, "Node.js", r)
         nf = tk.Frame(f, bg=bg)
@@ -1351,6 +1379,9 @@ class SettingsDialog(Dialog):
         if d:
             var.set(os.path.normpath(d))
 
+    def _selected_source(self):
+        return next((k for k, s in SOURCES.items() if s["label"] == self.source.get()), "github")
+
     def _install(self, k):
         if self._ok():
             self.app.update_gamecast([k])
@@ -1373,6 +1404,7 @@ class SettingsDialog(Dialog):
         st = self.app.cfg["settings"]
         for k, v in VERSIONS.items():
             st[v["setting"]] = os.path.normpath(self.dirs[k].get().strip() or DEFAULT_SETTINGS[v["setting"]])
+        st["source"] = self._selected_source()
         st["node"] = self.node.get().strip() or "node"
         st["stop_timeout"] = timeout
         st["check_updates"] = bool(self.check_updates.get())
@@ -3025,12 +3057,32 @@ class App:
         self.alert(f"Imported {len(done)} server{'s' if len(done) != 1 else ''}", msg,
                    tone="warn" if notes else "good")
 
+    def source(self):
+        """The chosen download source for Gamecast (a SOURCES key)."""
+        s = self.cfg["settings"].get("source")
+        return s if s in SOURCES else "github"
+
+    def repo_url(self, version):
+        return repo_url(version, self.source())
+
+    def ask_download(self, title, message):
+        """Ask whether to download Gamecast, and from which source (remembered). True to go ahead."""
+        order = sorted(SOURCES, key=lambda k: k != self.source())      # the current source first
+        buttons = [(SOURCES[k]["label"], k, "ghost" if n else "primary") for n, k in enumerate(order)]
+        pick = MessageDialog(self, title, message, buttons + [("Not now", None, "ghost")]).result
+        if not pick:
+            return False
+        if pick != self.source():
+            self.cfg["settings"]["source"] = pick
+            self.save()
+        return True
+
     def first_run_prompt(self):
-        if self.confirm("Get Gamecast",
-                        "Gamecast is not downloaded yet.\n\nDownload it from GitHub now into\n"
-                        f"{self.cfg['settings']['gamecast_dir']}?\n\n"
-                        "If you already have a copy, choose Not now and set its folder in Settings.",
-                        yes="Download", no="Not now"):
+        if self.ask_download("Get Gamecast",
+                             "Gamecast is not downloaded yet.\n\nDownload it now into\n"
+                             f"{self.cfg['settings']['gamecast_dir']}?\n\n"
+                             "Choose where to download it from; both have the same files. If you already "
+                             "have a copy, choose Not now and set its folder in Settings."):
             self.update_gamecast(["2.0"])
 
     def versions_in_use(self):
@@ -3050,6 +3102,7 @@ class App:
             return self.alert("Stop servers first", "Stop these servers before updating their Gamecast copy:\n\n"
                               + "\n".join(busy), tone="warn")
         names = " and ".join(VERSIONS[k]["label"] for k in versions)
+        source = self.source()
         win = TaskWindow(self, f"Install / update {names}")
 
         def out(line):
@@ -3058,9 +3111,9 @@ class App:
         def job():
             ok = True
             for k, d in dirs.items():
-                out(f"── {VERSIONS[k]['label']} ({VERSIONS[k]['repo']})")
+                out(f"── {VERSIONS[k]['label']} ({repo_url(k, source)})")
                 try:
-                    ok = self._fetch_gamecast(d, out, VERSIONS[k]["repo"], VERSIONS[k]["size"]) and ok
+                    ok = self._fetch_gamecast(d, out, k, source) and ok
                 except Exception as e:  # report anything to the window
                     out(f"Error: {e}")
                     ok = False
@@ -3078,10 +3131,10 @@ class App:
             return True
         ver = cfg.get("version", "2.0")
         v = VERSIONS[ver]
-        if self.confirm(f"Install {v['label']}?",
-                        f"“{cfg['name']}” runs on {v['label']}, which isn't installed yet.\n\n"
-                        f"Download it ({v['size']}) from {v['repo']} into\n{self.shared_dir(ver)}?",
-                        yes="Download"):
+        if self.ask_download(f"Install {v['label']}?",
+                             f"“{cfg['name']}” runs on {v['label']}, which isn't installed yet.\n\n"
+                             f"Download it ({v['size']}) into\n{self.shared_dir(ver)}?\n\n"
+                             "Choose where to download it from; both have the same files."):
             self.update_gamecast([ver], then=then)
         return False
 
@@ -3093,12 +3146,26 @@ class App:
             out(raw.decode("utf-8", "replace").rstrip())
         return p.wait() == 0
 
-    def _fetch_gamecast(self, gdir, out, repo=REPO_URL, size="about 50 MB"):
+    def _use_source(self, git, gdir, out, version, source):
+        """Point a git copy at the chosen source. Copies cloned from anywhere else (a fork) are left alone."""
+        p = subprocess.run([git, "remote", "get-url", "origin"], cwd=gdir, capture_output=True, text=True,
+                           creationflags=NO_WINDOW)
+        origin = p.stdout.strip().rstrip("/").removesuffix(".git").lower()
+        want = repo_url(version, source)
+        if origin == want.lower():
+            return True
+        if origin not in {repo_url(version, s).lower() for s in SOURCES}:
+            out(f"This copy has its own git remote ({p.stdout.strip() or 'none'}), so it updates from there.")
+            return True
+        return self._run([git, "remote", "set-url", "origin", want + ".git"], gdir, out)
+
+    def _fetch_gamecast(self, gdir, out, version, source):
+        repo, size = repo_url(version, source), VERSIONS[version]["size"]
         git = shutil.which("git")
         is_repo = os.path.isdir(os.path.join(gdir, ".git"))
         if git and is_repo:
             out(f"Updating {gdir} with git…")
-            return self._run([git, "pull", "--ff-only"], gdir, out)
+            return self._use_source(git, gdir, out, version, source) and self._run([git, "pull", "--ff-only"], gdir, out)
         if git and os.path.isdir(gdir) and not os.listdir(gdir):
             os.rmdir(gdir)
         if git and not os.path.exists(gdir):
@@ -3110,14 +3177,16 @@ class App:
         out(f"Downloading {zip_url} ({size})…")
         with tempfile.TemporaryDirectory() as tmp:
             zpath = os.path.join(tmp, "gamecast.zip")
-            last = [0]
-
-            def hook(blocks, bsize, total):
-                done = blocks * bsize
-                if done - last[0] >= 5 * 1048576:
-                    last[0] = done
-                    out(f"  {done // 1048576} MB")
-            urllib.request.urlretrieve(zip_url, zpath, hook)
+            done = last = 0
+            # EZject refuses Python's default user agent, so say who is asking
+            req = urllib.request.Request(zip_url, headers={"User-Agent": f"IFL-Gamehost/{APP_VERSION}"})
+            with urllib.request.urlopen(req, timeout=60) as r, open(zpath, "wb") as f:
+                while chunk := r.read(65536):
+                    f.write(chunk)
+                    done += len(chunk)
+                    if done - last >= 5 * 1048576:
+                        last = done
+                        out(f"  {done // 1048576} MB")
             out("Extracting…")
             with zipfile.ZipFile(zpath) as z:
                 z.extractall(tmp)
