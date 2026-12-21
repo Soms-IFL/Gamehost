@@ -238,6 +238,198 @@ def save_config(cfg):
     os.replace(tmp, CONFIG_FILE)
 
 
+# ---------------------------------------------------------------- finding existing Gamecast servers
+
+SCAN_SKIP = {"node_modules", "appdata", "library", "$recycle.bin", "windows", "program files",
+             "program files (x86)", "programdata", "proc", "sys", "dev", "snap", "public", "videos",
+             "thumbs", "site-packages", "dist-packages", "__pycache__"}
+
+
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def is_gamecast_install(d):
+    """A folder holding Gamecast's server.js (v1 or 2.0)."""
+    if not os.path.isfile(os.path.join(d, "server.js")):
+        return False
+    pkg = read_json(os.path.join(d, "package.json")) or {}
+    return pkg.get("name") == "ifl-simulator" or "International Football League" in str(pkg.get("description", ""))
+
+
+def gamecast_label(install):
+    """'2.0' for the Season 5 code, 'v1' for the original release."""
+    if not install:
+        return ""
+    if os.path.isfile(os.path.join(install, "postseason.js")) or os.path.isfile(os.path.join(install, "public", "arena.js")):
+        return "2.0"
+    return "v1"
+
+
+def is_league_data(d):
+    """A Gamecast data folder: has a saved league, or a config.json with an admin password."""
+    if os.path.isfile(os.path.join(d, "league.json")):
+        return True
+    cfg = read_json(os.path.join(d, "config.json"))
+    return isinstance(cfg, dict) and "adminPassword" in cfg
+
+
+def systemd_services(unit_dir="/etc/systemd/system"):
+    """Gamecast systemd units on Linux: {install dir: {"unit", "data_dir", "port", "host"}}."""
+    found = {}
+    for unit in glob.glob(os.path.join(unit_dir, "*.service")):
+        try:
+            with open(unit, encoding="utf-8") as f:
+                text = f.read()
+        except OSError:
+            continue
+        if "server.js" not in text:
+            continue
+        info = {"unit": os.path.basename(unit)[:-len(".service")]}
+        wd = None
+        for line in text.splitlines():
+            line = line.strip()
+            if line.startswith("WorkingDirectory="):
+                wd = line.split("=", 1)[1].strip().strip('"')
+            elif line.startswith("Environment="):
+                for part in shlex.split(line.split("=", 1)[1]):
+                    k, _, v = part.partition("=")
+                    if k == "IFL_DATA_DIR":
+                        info["data_dir"] = v
+                    elif k == "PORT" and v.isdigit():
+                        info["port"] = int(v)
+                    elif k == "HOST":
+                        info["host"] = v
+        if wd:
+            if "data_dir" in info and not os.path.isabs(info["data_dir"]):
+                info["data_dir"] = os.path.join(wd, info["data_dir"])
+            found[os.path.normcase(os.path.abspath(wd))] = info
+    return found
+
+
+def startup_shortcuts(install):
+    """Windows Startup-folder shortcuts (made by Gamecast's setup.bat) that start this install."""
+    if not IS_WIN or not install:
+        return []
+    folder = os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs\Startup")
+    needles = [install.lower().encode(enc, "ignore") for enc in ("utf-16-le", "mbcs")]
+    hits = []
+    for lnk in glob.glob(os.path.join(folder, "*.lnk")):
+        try:
+            with open(lnk, "rb") as f:
+                data = f.read().lower()
+        except OSError:
+            continue
+        if any(n and n in data for n in needles):
+            hits.append(lnk)
+    return hits
+
+
+def default_scan_roots():
+    home = os.path.expanduser("~")
+    roots = [home, os.path.dirname(APP_DIR)]
+    if not IS_WIN:
+        roots += ["/opt", "/srv", "/var/www"]
+    seen, out = set(), []
+    for r in roots:
+        k = os.path.normcase(os.path.abspath(r))
+        if os.path.isdir(r) and k not in seen:
+            seen.add(k)
+            out.append(r)
+    return out
+
+
+def scan_for_gamecast(roots, max_depth=4, limit=40000, cancel=None):
+    """Find Gamecast installs and stand-alone data folders under the given folders.
+
+    Returns a list of dicts: name, install (or None), data_dir, port, host, version,
+    has_league, saved (mtime of league.json), service (Linux unit name), shortcuts."""
+    services = systemd_services() if not IS_WIN else {}
+    own = os.path.normcase(os.path.abspath(os.path.join(APP_DIR, "Gamecast")))
+    installs, datas = [], []
+    visited = 0
+    stack = [(os.path.abspath(r), 0) for r in roots]
+    seen = set()
+    while stack:
+        d, depth = stack.pop()
+        key = os.path.normcase(d)
+        if key in seen:
+            continue
+        seen.add(key)
+        visited += 1
+        if visited > limit or (cancel and cancel()):
+            break
+        if is_gamecast_install(d):
+            installs.append(d)
+            continue                    # its data folder is handled with it
+        if is_league_data(d):
+            datas.append(d)
+            continue
+        if depth >= max_depth:
+            continue
+        try:
+            with os.scandir(d) as it:
+                for e in it:
+                    if e.is_dir(follow_symlinks=False) and not e.name.startswith(".") \
+                            and e.name.lower() not in SCAN_SKIP:
+                        stack.append((e.path, depth + 1))
+        except OSError:
+            pass
+
+    found, used = [], set()
+    for inst in installs:
+        svc = services.get(os.path.normcase(inst), {})
+        data_dir = os.path.abspath(svc.get("data_dir") or os.path.join(inst, "data"))
+        if os.path.normcase(inst) == own and not is_league_data(data_dir):
+            continue                    # Gamehost's own, unused copy of Gamecast
+        used.add(os.path.normcase(data_dir))
+        found.append(describe_league(data_dir, inst, svc))
+    for d in datas:
+        if os.path.normcase(d) not in used:
+            used.add(os.path.normcase(d))
+            found.append(describe_league(d, None, {}))
+    found.sort(key=lambda f: (f["name"].lower(), f["data_dir"].lower()))
+    return found
+
+
+def describe_league(data_dir, install, svc):
+    cfg = read_json(os.path.join(data_dir, "config.json")) or {}
+    league = os.path.join(data_dir, "league.json")
+    port = svc.get("port") or cfg.get("port") or 3000
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        port = 3000
+    base = install or (os.path.dirname(data_dir) if os.path.basename(data_dir).lower() == "data" else data_dir)
+    return {
+        "name": os.path.basename(base.rstrip("\\/")) or "League",
+        "install": install,
+        "data_dir": data_dir,
+        "port": port,
+        "host": svc.get("host") or cfg.get("host") or "0.0.0.0",
+        "version": gamecast_label(install),
+        "has_league": os.path.isfile(league),
+        "saved": os.path.getmtime(league) if os.path.isfile(league) else None,
+        "service": svc.get("unit"),
+        "shortcuts": startup_shortcuts(install),
+    }
+
+
+def folder_size(path):
+    total = 0
+    for dirpath, _dirs, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.path.getsize(os.path.join(dirpath, f))
+            except OSError:
+                pass
+    return total
+
+
 # ---------------------------------------------------------------- server process
 
 class Instance:
@@ -903,6 +1095,196 @@ class TaskWindow(Dialog):
         self.btn.set(text="Close", enabled=True)
 
 
+class ImportDialog(Dialog):
+    """Finds Gamecast servers already on this computer and picks which to bring into Gamehost."""
+
+    def __init__(self, app, found=None):
+        super().__init__(app, "Import existing servers")
+        P, px, f = self.look.P, self.look.px, self.look.f
+        self.result = None
+        self.found = []
+        self.picked = set()
+        self.roots = default_scan_roots()
+        self.cancelled = False
+        self.resizable(True, True)
+        bg = P["surface"]
+        b = self.body
+
+        tk.Label(b, text="Gamehost looks for Gamecast installs and data folders on this computer. Each league "
+                         "keeps its port, admin password and saved games.",
+                 font=f["ui"], fg=P["text-2"], bg=bg, justify="left", wraplength=px(720)).pack(anchor="w")
+
+        row = tk.Frame(b, bg=bg)
+        row.pack(fill="x", pady=(px(12), px(8)))
+        tk.Label(row, text="LOOKING IN", font=f["sm-b"], fg=P["muted"], bg=bg).pack(side="left")
+        self.where = tk.Label(row, text="", font=f["sm"], fg=P["text-2"], bg=bg, anchor="w")
+        self.where.pack(side="left", fill="x", expand=True, padx=px(10))
+        self.rescan_btn = Pill(row, self.look, "Scan again", self.scan, small=True)
+        self.rescan_btn.pack(side="right")
+        Pill(row, self.look, "Choose folder…", self.choose, small=True).pack(side="right", padx=px(6))
+
+        lf = tk.Frame(b, bg=bg, highlightthickness=1, highlightbackground=P["border"])
+        lf.pack(fill="both", expand=True)
+        cols = ("pick", "version", "port", "status", "location")
+        self.tree = ttk.Treeview(lf, columns=cols, selectmode="none", height=8)
+        self.tree.heading("#0", text="LEAGUE", anchor="w")
+        self.tree.column("#0", width=px(170), stretch=False)
+        for c, t, w, s in (("pick", "IMPORT", 64, False), ("version", "GAMECAST", 84, False),
+                           ("port", "PORT", 60, False), ("status", "STATUS", 150, False),
+                           ("location", "DATA FOLDER", 330, True)):
+            self.tree.heading(c, text=t, anchor="w")
+            self.tree.column(c, width=px(w), stretch=s, anchor="w")
+        self.tree.tag_configure("off", foreground=P["muted"])
+        self.tree.tag_configure("warn", foreground=P["warn"])
+        self.tree.tag_configure("odd", background=blend(P["surface"], P["surface-2"], 0.6))
+        sb = ttk.Scrollbar(lf, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.tree.bind("<Button-1>", self._click)
+        self.note = tk.Label(b, text="", font=f["sm"], fg=P["muted"], bg=bg, anchor="w", justify="left",
+                             wraplength=px(720))
+        self.note.pack(fill="x", pady=(px(6), px(10)))
+
+        self.own_code = tk.BooleanVar(value=True)
+        self.copy_data = tk.BooleanVar(value=False)
+        self.drop_shortcuts = tk.BooleanVar(value=True)
+        Check(b, self.look, "Run each league with its own Gamecast code (recommended: replays keep matching "
+                            "the rules they were played under)", self.own_code).pack(anchor="w")
+        Check(b, self.look, "Copy each league into Gamehost's servers folder and leave the original untouched",
+              self.copy_data).pack(anchor="w", pady=(px(6), 0))
+        if IS_WIN:
+            Check(b, self.look, "Remove Gamecast's own start-at-login shortcuts for these leagues, so they "
+                                "don't also start outside Gamehost", self.drop_shortcuts).pack(anchor="w",
+                                                                                                 pady=(px(6), 0))
+
+        self.import_btn = self.add_button("Import", self._ok, kind="primary")
+        self.add_button("Cancel", self._cancel)
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+        if found is not None:
+            self._show(found)
+        else:
+            self.after(50, self.scan)
+        self.show()
+
+    # scanning runs in a thread so the window stays responsive
+    def scan(self):
+        P = self.look.P
+        self.where.config(text="   ·   ".join(self.roots))
+        self.note.config(text="Scanning…", fg=P["muted"])
+        self.rescan_btn.set(enabled=False)
+        self.import_btn.set(enabled=False)
+        for i in self.tree.get_children():
+            self.tree.delete(i)
+        roots = list(self.roots)
+
+        def job():
+            res = scan_for_gamecast(roots, cancel=lambda: self.cancelled)
+            for r in res:
+                r["running"] = port_in_use(r["port"], r["host"])
+            if not self.cancelled:
+                self.app.call_soon(self._show, res)
+        threading.Thread(target=job, daemon=True).start()
+
+    def choose(self):
+        d = filedialog.askdirectory(parent=self, title="Folder with your Gamecast server",
+                                    initialdir=os.path.expanduser("~"))
+        if d:
+            self.roots = [os.path.normpath(d)]
+            self.scan()
+
+    def _managed_by(self, item):
+        key = os.path.normcase(os.path.abspath(item["data_dir"]))
+        for s in self.app.cfg["servers"]:
+            if os.path.normcase(os.path.abspath(s["data_dir"])) == key:
+                return s["name"]
+        return None
+
+    def _show(self, found):
+        if not self.winfo_exists():
+            return
+        P = self.look.P
+        self.where.config(text="   ·   ".join(self.roots))
+        self.rescan_btn.set(enabled=True)
+        self.found = found
+        self.picked = set()
+        for i in self.tree.get_children():
+            self.tree.delete(i)
+        notes = []
+        for n, item in enumerate(found):
+            item.setdefault("running", False)
+            managed = self._managed_by(item)
+            item["managed"] = managed
+            if managed:
+                status, tag = f"In Gamehost as {managed}", "off"
+            elif item["running"]:
+                status, tag = f"Port {item['port']} in use", "warn"
+            elif not item["has_league"]:
+                status, tag = "No league saved yet", ""
+            else:
+                saved = time.strftime("%d %b %Y", time.localtime(item["saved"]))
+                status, tag = f"Saved {saved}", ""
+            iid = str(n)
+            if not managed:
+                self.picked.add(iid)
+            self.tree.insert("", "end", iid=iid, text="  " + item["name"],
+                             values=("✓" if iid in self.picked else "—", item["version"] or "—",
+                                     item["port"], status, item["data_dir"]),
+                             tags=tuple(t for t in (tag, "odd" if n % 2 else "") if t))
+        if any(i["running"] and not i["managed"] for i in found):
+            notes.append("“Port in use” usually means that league is still running outside Gamehost. Stop it "
+                         "(close its start-ifl window, or stop its service) before starting it from Gamehost.")
+        if any(i.get("service") and not i["managed"] for i in found):
+            units = sorted({i["service"] for i in found if i.get("service") and not i["managed"]})
+            notes.append("Gamecast's background service also runs a league here. After importing, turn it off "
+                         "with:  sudo systemctl disable --now " + " ".join(units))
+        if not found:
+            notes.append("No Gamecast servers found here. Use “Choose folder…” to point at the folder that "
+                         "holds server.js, or at a data folder.")
+        else:
+            notes.insert(0, "Click a row to include or skip it.")
+        self.note.config(text="\n".join(notes), fg=P["muted"])
+        self._update_btn()
+
+    def _click(self, e):
+        iid = self.tree.identify_row(e.y)
+        if not iid or self.found[int(iid)].get("managed"):
+            return
+        if iid in self.picked:
+            self.picked.discard(iid)
+        else:
+            self.picked.add(iid)
+        self.tree.set(iid, "pick", "✓" if iid in self.picked else "—")
+        self._update_btn()
+
+    def _update_btn(self):
+        n = len(self.picked)
+        self.import_btn.set(text=f"Import {n} server{'s' if n != 1 else ''}" if n else "Import", enabled=n > 0)
+
+    def _cancel(self):
+        self.cancelled = True
+        self.destroy()
+
+    def _ok(self):
+        items = [self.found[int(i)] for i in sorted(self.picked, key=int)]
+        if not items:
+            return
+        own = self.own_code.get()
+        if not own and any(i["version"] == "v1" for i in items):
+            if not self.app.confirm(
+                    "Upgrade v1 leagues?",
+                    "Some of these leagues were made with Gamecast v1. Running them with Gamehost's shared "
+                    "copy of Gamecast 2.0 upgrades their saves on first start.\n\nGamecast's UPDATE.txt says to "
+                    "back up first and check the save with  node server.js --check-upgrade.  Keeping each "
+                    "league's own code avoids this.", yes="Use the shared copy", no="Go back", parent=self,
+                    tone="warn"):
+                return
+        self.result = {"items": items, "own_code": own, "copy": self.copy_data.get(),
+                       "drop_shortcuts": IS_WIN and self.drop_shortcuts.get()}
+        self.cancelled = True
+        self.destroy()
+
+
 # ---------------------------------------------------------------- main window
 
 class App:
@@ -940,14 +1322,16 @@ class App:
             root.iconify()
         if cfg_error:
             root.after(300, lambda: self.alert("Settings file", cfg_error, tone="warn"))
-        if not self.gamecast_ok():
-            root.after(400, self.first_run_prompt)
-        else:
-            for inst in self.instances.values():
-                if inst.cfg.get("autostart"):
-                    self.start(inst, quiet=True)
+        for inst in self.instances.values():
+            if inst.cfg.get("autostart") and self.gamecast_ok(self.gamecast_dir(inst)):
+                self.start(inst, quiet=True)
+        root.after(400, self.startup_checks)
         if self.instances:
             self.select(next(iter(self.instances)))
+
+    def call_soon(self, fn, *args):
+        """Run fn(*args) on the Tk thread. Safe to call from worker threads."""
+        self.events.put(("call", None, None, (fn, args)))
 
     # ------------------------------------------------------------ messages
     def alert(self, title, message, parent=None, tone=None):
@@ -1011,6 +1395,7 @@ class App:
         dark_titlebar(self.root, L.name == "dark")
         self.btns = {}
         self.root.bind("<Control-n>", lambda e: self.add_server())
+        self.root.bind("<Control-i>", lambda e: self.import_servers())
 
         # -- top nav bar (header.nav)
         nav = tk.Frame(self.root, bg=P["nav"], height=px(55))
@@ -1091,7 +1476,8 @@ class App:
         for key, text, cmd, kind in (("remove", "Remove", self.remove_server, "danger"),
                                      ("dup", "Duplicate", self.duplicate_server, "ghost"),
                                      ("edit", "Edit", self.edit_server, "ghost"),
-                                     ("add", "＋  Add server", self.add_server, "solid")):
+                                     ("add", "＋  Add server", self.add_server, "solid"),
+                                     ("import", "Import", lambda: self.import_servers(), "ghost")):
             self.btns[key] = Pill(top, L, text, cmd, kind=kind, small=True)
             self.btns[key].pack(side="right", padx=(px(6), 0))
         tk.Frame(b, bg=P["border"], height=1).pack(fill="x")
@@ -1119,7 +1505,8 @@ class App:
         self.tree.bind("<Double-1>", lambda e: self.edit_server())
         self.tree.bind("<Button-3>", self.context_menu)
         self.tree.bind("<Delete>", lambda e: self.remove_server())
-        self.empty_note = tk.Label(tf, text="No servers yet. Click “＋ Add server” to make one.",
+        self.empty_note = tk.Label(tf, text="No servers yet. Click “＋ Add server” to make one, or “Import” to "
+                                        "bring in leagues you already host.",
                                    font=L.f["ui"], fg=P["muted"], bg=P["surface"])
         pane.add(card, stretch="always", minsize=px(170), height=px(250))
 
@@ -1743,6 +2130,13 @@ class App:
         try:
             for _ in range(2000):
                 kind, sid, proc, payload = self.events.get_nowait()
+                if kind == "call":
+                    fn, args = payload
+                    try:
+                        fn(*args)
+                    except tk.TclError:
+                        pass            # its window was closed meanwhile
+                    continue
                 inst = self.instances.get(sid)
                 if not inst or inst.proc is not proc:
                     continue
@@ -1860,6 +2254,146 @@ class App:
             os.remove(path)
 
     # ------------------------------------------------------------ gamecast download
+    # ------------------------------------------------------------ importing existing servers
+    def startup_checks(self):
+        """On a first launch, offer to import leagues already on this PC, then to download Gamecast."""
+        if self.instances:
+            return self._maybe_offer_download()
+
+        def job():
+            try:
+                found = scan_for_gamecast(default_scan_roots())
+                for f in found:
+                    f["running"] = port_in_use(f["port"], f["host"])
+            except Exception:
+                found = []
+            self.call_soon(self._offer_import, found)
+        threading.Thread(target=job, daemon=True).start()
+
+    def _offer_import(self, found):
+        if not self.instances and found:
+            n = len(found)
+            names = ", ".join(f["name"] for f in found[:4]) + (" …" if n > 4 else "")
+            if self.confirm("Existing servers found",
+                            f"Found {n} Gamecast server{'s' if n != 1 else ''} on this computer ({names}).\n\n"
+                            "Import them into Gamehost?", yes="Review and import", no="Not now"):
+                self.import_servers(found)
+        self._maybe_offer_download()
+
+    def _maybe_offer_download(self):
+        needs_shared = not self.instances or any(not i.cfg.get("gamecast_dir") for i in self.instances.values())
+        if needs_shared and not self.gamecast_ok():
+            self.first_run_prompt()
+
+    def unique_name(self, base, taken):
+        name, n = base, 2
+        while name.lower() in taken:
+            name, n = f"{base} {n}", n + 1
+        taken.add(name.lower())
+        return name
+
+    def import_servers(self, found=None):
+        d = ImportDialog(self, found)
+        if not d.result:
+            return
+        r = d.result
+        taken = {s["name"].lower() for s in self.cfg["servers"]}
+        planned_ports = []          # (port, host) of servers planned in this import
+        plan, notes = [], []
+        for item in r["items"]:
+            name = self.unique_name(item["name"], taken)
+            port, host = item["port"], item["host"]
+
+            def clash(p):
+                return self.port_conflict(p, host) or any(p == q and hosts_overlap(host, h) for q, h in planned_ports)
+            if clash(port):
+                new = next((p for p in range(port + 1, 65536) if not clash(p)), port)
+                notes.append(f"{name}: port {port} was taken by another Gamehost server, so it now uses {new}. "
+                             "Update any router port forward or links.")
+                port = new
+            planned_ports.append((port, host))
+            gdir = item["install"] if r["own_code"] and item["install"] else ""
+            data_dir = item["data_dir"]
+            if r["copy"]:
+                data_dir = self.default_data_dir(name)
+                k = 2
+                while os.path.exists(data_dir) and os.listdir(data_dir):
+                    data_dir = self.default_data_dir(f"{name}-{k}")
+                    k += 1
+            plan.append({"item": item, "name": name, "port": port, "host": host, "gamecast_dir": gdir,
+                         "data_dir": data_dir})
+            if item["running"]:
+                notes.append(f"{name}: its port was in use when Gamehost looked, so it is probably still running "
+                             "outside Gamehost. Stop that copy before starting it here.")
+            if item.get("service"):
+                notes.append(f"{name} is also run by the “{item['service']}” service. Turn it off with: "
+                             f"sudo systemctl disable --now {item['service']}")
+            if not gdir and not self.gamecast_ok():
+                notes.append(f"{name} needs Gamehost's shared copy of Gamecast: use Update Gamecast before "
+                             "starting it.")
+
+        if not r["copy"]:
+            return self._finish_import(plan, r, notes)
+
+        win = TaskWindow(self, "Import servers")
+
+        def out(line):
+            self.call_soon(win.write, line)
+
+        def job():
+            ok = True
+            for p in plan:
+                src = p["item"]["data_dir"]
+                try:
+                    size = folder_size(src)
+                    out(f"Copying {p['name']} ({size / 1048576:.1f} MB)\n  from {src}\n  to   {p['data_dir']}")
+                    shutil.copytree(src, p["data_dir"], dirs_exist_ok=True)
+                except (OSError, shutil.Error) as e:
+                    out(f"  Failed: {e}")
+                    p["failed"] = True
+                    ok = False
+            self.call_soon(lambda: (win.finish(ok), self._finish_import(plan, r, notes)))
+        threading.Thread(target=job, daemon=True).start()
+
+    def _finish_import(self, plan, r, notes):
+        done = []
+        for p in plan:
+            if p.get("failed"):
+                notes.append(f"{p['name']} was not imported because copying its data failed.")
+                continue
+            srv = dict(SERVER_DEFAULTS, name=p["name"], port=p["port"], host=p["host"], password="",
+                       data_dir=os.path.normpath(p["data_dir"]), gamecast_dir=p["gamecast_dir"])
+            srv["id"] = self.new_id(srv["name"])
+            self.cfg["servers"].append(srv)
+            self.instances[srv["id"]] = Instance(srv)
+            code = f"its own Gamecast {p['item']['version']} code" if p["gamecast_dir"] else "the shared Gamecast copy"
+            where = "a copy of its data" if r["copy"] else "its data where it is"
+            done.append(f"•  {p['name']}: port {p['port']}, using {code} and {where}")
+            if r["drop_shortcuts"]:
+                for lnk in p["item"].get("shortcuts", []):
+                    if not os.path.exists(lnk):
+                        continue
+                    keep = os.path.join(APP_DIR, "removed-startup-shortcuts")
+                    try:
+                        os.makedirs(keep, exist_ok=True)
+                        os.replace(lnk, os.path.join(keep, os.path.basename(lnk)))
+                        notes.append(f"Moved the start-at-login shortcut “{os.path.basename(lnk)}” to "
+                                     f"{keep} (move it back to the Startup folder to restore it).")
+                    except OSError as e:
+                        notes.append(f"Could not remove the shortcut {lnk}: {e}")
+        if not done:
+            if notes:
+                self.alert("Nothing imported", "\n\n".join(notes), tone="warn")
+            return
+        self.save()
+        self.refresh_all()
+        self.select(self.cfg["servers"][-1]["id"])
+        msg = "\n".join(done)
+        if notes:
+            msg += "\n\n" + "\n\n".join(notes)
+        self.alert(f"Imported {len(done)} server{'s' if len(done) != 1 else ''}", msg,
+                   tone="warn" if notes else "good")
+
     def first_run_prompt(self):
         if self.confirm("Get Gamecast",
                         "Gamecast is not downloaded yet.\n\nDownload it from GitHub now into\n"
@@ -1877,7 +2411,7 @@ class App:
         win = TaskWindow(self, "Update Gamecast")
 
         def out(line):
-            self.root.after(0, win.write, line)
+            self.call_soon(win.write, line)
 
         def job():
             ok = False
@@ -1885,8 +2419,8 @@ class App:
                 ok = self._fetch_gamecast(gdir, out)
             except Exception as e:  # report anything to the window
                 out(f"Error: {e}")
-            self.root.after(0, win.finish, ok)
-            self.root.after(0, self.refresh_header)
+            self.call_soon(win.finish, ok)
+            self.call_soon(self.refresh_header)
         threading.Thread(target=job, daemon=True).start()
 
     def _run(self, cmd, cwd, out):

@@ -37,7 +37,19 @@ Gamehost is a window app, so it needs a desktop session (or `ssh -X`). On a head
 
 ### First launch
 
-On first launch Gamehost offers to download Gamecast into `Gamecast\` next to this file, using git when it is installed or a zip from GitHub otherwise. To use a copy you already have, choose No and set its folder in **Settings**.
+On first launch Gamehost looks for Gamecast servers already on this computer and offers to import them (see below). If it still needs a copy of Gamecast, it offers to download one into `Gamecast\` next to this file, using git when it is installed or a zip from GitHub otherwise. To use a copy you already have, choose Not now and set its folder in **Settings**.
+
+## Importing servers you already host
+
+Click **Import** (or press Ctrl+I) to bring in leagues you set up before Gamehost, for example with Gamecast's `setup.bat` / `setup.sh`. Gamehost searches your home folder for Gamecast installs (v1 or 2.0) and for stand-alone data folders. To search somewhere else, such as another drive or `/opt`, use **Choose folder…**.
+
+Each league keeps its port, listen address, admin password and saved games:
+
+- **Its own Gamecast code** (on by default): the league keeps running on the Gamecast version it was played on, so replays still match their results. Turn this off to run it on Gamehost's shared copy instead. For a v1 league, that upgrades its save on first start, so Gamehost asks you to confirm and points you to Gamecast's `UPDATE.txt`.
+- **Copy into Gamehost** (off by default): copies the data folder into `servers\` and leaves the original untouched. Otherwise Gamehost uses the data folder where it is.
+- **Start-at-login shortcuts** (Windows): moves the shortcut that Gamecast's setup made into `removed-startup-shortcuts\`, so the league doesn't also start outside Gamehost. Move it back to restore it.
+- **Port clashes:** if another Gamehost server already uses the port, the imported league gets the next free one, and Gamehost tells you so you can update port forwards.
+- **Already running:** a league whose port is in use is probably still running outside Gamehost. Stop it before starting it from Gamehost. On Linux, Gamehost also reads the `ifl` systemd service (including `IFL_DATA_DIR` and `PORT`) and gives you the command to turn it off.
 
 ## What it does
 
@@ -45,6 +57,7 @@ On first launch Gamehost offers to download Gamecast into `Gamecast\` next to th
 - **Ports.** Gamehost won't save two servers on the same port, and before starting a server it checks that no other program is using the port. **Find a free port** picks the next open one.
 - **Start, stop, restart**, one server or all of them. Stopping asks Gamecast to save the league first and only force-closes it after the stop timeout (15 s by default, set in Settings).
 - **Crash recovery.** A server that exits unexpectedly is restarted after 3 seconds. Gamehost gives up after 5 crashes within 2 minutes.
+- **Import** leagues you already host, with their settings and saved games.
 - **Console** for each server, also saved to `logs\<server>.log`.
 - **Extras:** open in browser, copy the local or network address, open the data folder, show the admin password, add a Windows Firewall rule for the port, start servers when Gamehost opens, and open Gamehost when you sign in to Windows (minimized).
 
