@@ -2,6 +2,14 @@
 
 A desktop app for hosting one or more [IFL Gamecast](https://github.com/Soms-IFL/Gamecast) servers from one window.
 
+## Get it
+
+Download this repository (**Code → Download ZIP**) and unzip it, or clone it:
+
+```
+git clone https://github.com/Soms-IFL/Gamehost.git
+```
+
 ## Running it
 
 You need **Python 3** with Tkinter and **Node.js 18 or newer** (for Gamecast itself).
