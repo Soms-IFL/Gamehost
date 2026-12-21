@@ -37,7 +37,7 @@ import tkinter.font as tkfont
 from tkinter import ttk, filedialog
 
 APP_NAME = "IFL Gamehost"
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.4.0"
 APP_REPO = "Soms-IFL/Gamehost"
 UPDATE_API = f"https://api.github.com/repos/{APP_REPO}/releases/latest"
 # Updates are only downloaded from GitHub (release files redirect to its download hosts).
