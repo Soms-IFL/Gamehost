@@ -39,6 +39,23 @@ Gamehost is a window app, so it needs a desktop session (or `ssh -X`). On a head
 
 On first launch Gamehost looks for Gamecast servers already on this computer and offers to import them (see below). If it still needs a copy of Gamecast 2.0, it offers to download one into `Gamecast\` next to this file, using git when it is installed or a zip from GitHub otherwise. To use a copy you already have, choose Not now and set its folder in **Settings**.
 
+## Running in the background (Windows)
+
+Gamehost puts the IFL crest in the system tray, next to the clock. Windows 11 may first put new icons behind the **^** arrow; drag it onto the taskbar to keep it in view.
+
+- **Closing the window keeps Gamehost running in the tray**, and your servers keep running too. The first time, a notification says so.
+- **Click the icon** to open Gamehost again. Hover over it to see how many servers are live.
+- **Right-click the icon** for a menu:
+  - every server with its version and status: open a live one in the browser, or start a stopped one
+  - Start all / Stop all
+  - Update Gamehost, when an update is out
+  - Quit Gamehost, which stops the servers (saving each league) and exits
+- **Notifications** appear while Gamehost is in the tray if a server crashes or an update is out.
+- **Only one Gamehost per folder.** Opening it again (for example from the .bat) brings up the copy that's already running.
+- **Opening at sign-in:** with **Settings → Open Gamehost when I sign in to Windows**, Gamehost starts in the tray and starts the servers marked to start.
+
+To make the window's **✕** quit instead, turn off **Settings → Background**. On Linux there's no tray icon, and closing the window quits as before.
+
 ## Updating Gamehost
 
 Gamehost checks [its releases on GitHub](https://github.com/Soms-IFL/Gamehost/releases) when it opens and every 12 hours. When a newer version is out, a banner shows under the top bar:
@@ -96,7 +113,7 @@ The window is styled after the Gamecast site: its navy dark theme, Inter and Bar
 | Path | What it is |
 | --- | --- |
 | `gamehost.pyw` | The app |
-| `assets\` | The IFL crest and the Inter / Barlow Condensed fonts (SIL Open Font License), loaded privately so nothing needs installing |
+| `assets\` | The IFL crest (SVG, and an .ico for the tray) and the Inter / Barlow Condensed fonts (SIL Open Font License), loaded privately so nothing needs installing |
 | `IFL Gamehost.bat` / `gamehost.sh` | Launchers for Windows / Linux |
 | `gamehost_shim.js` | Small Node preload that lets Gamehost stop a server cleanly on Windows |
 | `gamehost.json` | Your servers and settings (created on first save) |

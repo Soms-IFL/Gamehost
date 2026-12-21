@@ -37,7 +37,7 @@ import tkinter.font as tkfont
 from tkinter import ttk, filedialog
 
 APP_NAME = "IFL Gamehost"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 APP_REPO = "Soms-IFL/Gamehost"
 UPDATE_API = f"https://api.github.com/repos/{APP_REPO}/releases/latest"
 # Updates are only downloaded from GitHub (release files redirect to its download hosts).
@@ -76,6 +76,8 @@ DEFAULT_SETTINGS = {
     "check_updates": True,
     "skip_version": "",
     "last_update_check": 0,
+    "close_to_tray": True,         # Windows: the window's X hides Gamehost to the tray
+    "tray_hint_shown": False,
 }
 
 SERVER_DEFAULTS = {
@@ -1295,10 +1297,15 @@ class SettingsDialog(Dialog):
         self.hint(f, f"You have Gamehost {APP_VERSION} · last checked {when} · github.com/{APP_REPO}/releases",
                   r, col=1, span=1)
         r += 1
+        self.close_to_tray = tk.BooleanVar(value=st.get("close_to_tray", True))
         if IS_WIN:
+            self.label(f, "Background", r)
+            Check(f, self.look, "Closing the window keeps Gamehost and its servers running in the system tray",
+                  self.close_to_tray).grid(row=r, column=1, sticky="w")
+            r += 1
             Check(f, self.look, "Open Gamehost when I sign in to Windows "
-                                    "(minimized; starts the servers marked to start)",
-                  self.login).grid(row=r, column=1, sticky="w", pady=(px(10), 0))
+                                    "(in the tray; starts the servers marked to start)",
+                  self.login).grid(row=r, column=1, sticky="w", pady=(px(6), 0))
         self.add_button("Save", self._ok, kind="primary")
         self.add_button("Cancel", self.destroy)
         self.show()
@@ -1333,6 +1340,7 @@ class SettingsDialog(Dialog):
         st["node"] = self.node.get().strip() or "node"
         st["stop_timeout"] = timeout
         st["check_updates"] = bool(self.check_updates.get())
+        st["close_to_tray"] = bool(self.close_to_tray.get())
         if IS_WIN:
             self.app.set_login_start(self.login.get())
         self.app.save()
@@ -1552,11 +1560,247 @@ class ImportDialog(Dialog):
         self.destroy()
 
 
+# ---------------------------------------------------------------- system tray (Windows)
+
+TRAY_CLASS = "IFLGamehostTray"
+
+
+class TrayIcon:
+    """A Windows notification-area icon with a menu, run on its own thread with a Win32 message loop.
+
+    The app hands it a menu/tooltip snapshot with set_state(); clicks come back to the Tk thread
+    through app.call_soon."""
+
+    WM_TRAY = 0x8000 + 1          # WM_APP + 1: icon callback
+    WM_REFRESH = 0x8000 + 2       # tooltip changed
+    WM_BALLOON = 0x8000 + 3       # show a notification
+    WM_SHOWAPP = 0x8000 + 4       # sent by a second copy of Gamehost: bring this one to the front
+
+    def __init__(self, app, icon_path):
+        import ctypes.wintypes as wt
+        self.app = app
+        self.icon_path = icon_path
+        self.lock = threading.Lock()
+        self.tip = APP_NAME
+        self.menu_items = []      # [(label, action or None, flags)]; action None = separator
+        self.balloon = None
+        self.hwnd = None
+        self.ready = threading.Event()
+        self.wt = wt
+        u32, s32, k32 = ctypes.windll.user32, ctypes.windll.shell32, ctypes.windll.kernel32
+        self.u32, self.s32, self.k32 = u32, s32, k32
+        LRESULT = ctypes.c_ssize_t
+        self.WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+        u32.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+        u32.DefWindowProcW.restype = LRESULT
+        u32.CreateWindowExW.argtypes = [wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD, ctypes.c_int, ctypes.c_int,
+                                        ctypes.c_int, ctypes.c_int, wt.HWND, wt.HMENU, wt.HINSTANCE, wt.LPVOID]
+        u32.CreateWindowExW.restype = wt.HWND
+        u32.LoadImageW.argtypes = [wt.HINSTANCE, wt.LPCWSTR, wt.UINT, ctypes.c_int, ctypes.c_int, wt.UINT]
+        u32.LoadImageW.restype = wt.HANDLE
+        u32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+        u32.TrackPopupMenu.argtypes = [wt.HMENU, wt.UINT, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.HWND,
+                                       wt.LPVOID]
+        u32.AppendMenuW.argtypes = [wt.HMENU, wt.UINT, ctypes.c_size_t, wt.LPCWSTR]
+        u32.CreatePopupMenu.restype = wt.HMENU
+        u32.SetMenuDefaultItem.argtypes = [wt.HMENU, wt.UINT, wt.UINT]
+        u32.DestroyMenu.argtypes = [wt.HMENU]
+        u32.SetForegroundWindow.argtypes = [wt.HWND]
+        u32.DestroyWindow.argtypes = [wt.HWND]
+        u32.DestroyIcon.argtypes = [wt.HICON]
+        k32.GetModuleHandleW.restype = wt.HMODULE
+
+        class NOTIFYICONDATAW(ctypes.Structure):
+            _fields_ = [("cbSize", wt.DWORD), ("hWnd", wt.HWND), ("uID", wt.UINT), ("uFlags", wt.UINT),
+                        ("uCallbackMessage", wt.UINT), ("hIcon", wt.HICON), ("szTip", wt.WCHAR * 128),
+                        ("dwState", wt.DWORD), ("dwStateMask", wt.DWORD), ("szInfo", wt.WCHAR * 256),
+                        ("uVersion", wt.UINT), ("szInfoTitle", wt.WCHAR * 64), ("dwInfoFlags", wt.DWORD),
+                        ("guidItem", ctypes.c_byte * 16), ("hBalloonIcon", wt.HICON)]
+        self.NID = NOTIFYICONDATAW
+        s32.Shell_NotifyIconW.argtypes = [wt.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+        self.ready.wait(5)
+
+    # --- called from the Tk thread
+    def set_state(self, tip, menu_items):
+        with self.lock:
+            changed = tip != self.tip
+            self.tip, self.menu_items = tip[:127], menu_items
+        if changed and self.hwnd:
+            self.u32.PostMessageW(self.hwnd, self.WM_REFRESH, 0, 0)
+
+    def notify(self, title, text):
+        with self.lock:
+            self.balloon = (title[:63], text[:255])
+        if self.hwnd:
+            self.u32.PostMessageW(self.hwnd, self.WM_BALLOON, 0, 0)
+
+    def stop(self):
+        if self.hwnd:
+            self.u32.PostMessageW(self.hwnd, 0x0010, 0, 0)     # WM_CLOSE
+            self.thread.join(3)
+            self.hwnd = None
+
+    # --- tray thread
+    def _nid(self, flags):
+        nid = self.NID()
+        nid.cbSize = ctypes.sizeof(self.NID)
+        nid.hWnd = self.hwnd
+        nid.uID = 1
+        nid.uFlags = flags
+        nid.uCallbackMessage = self.WM_TRAY
+        nid.hIcon = self.hicon
+        with self.lock:
+            nid.szTip = self.tip
+        return nid
+
+    def _add(self):
+        self.s32.Shell_NotifyIconW(0, ctypes.byref(self._nid(0x01 | 0x02 | 0x04)))   # NIM_ADD: message|icon|tip
+
+    def _run(self):
+        u32, wt = self.u32, self.wt
+        hinst = self.k32.GetModuleHandleW(None)
+        self._proc = self.WNDPROC(self._wndproc)        # keep a reference for the lifetime of the window
+
+        class WNDCLASSW(ctypes.Structure):
+            _fields_ = [("style", wt.UINT), ("lpfnWndProc", self.WNDPROC), ("cbClsExtra", ctypes.c_int),
+                        ("cbWndExtra", ctypes.c_int), ("hInstance", wt.HINSTANCE), ("hIcon", wt.HICON),
+                        ("hCursor", wt.HANDLE), ("hbrBackground", wt.HBRUSH), ("lpszMenuName", wt.LPCWSTR),
+                        ("lpszClassName", wt.LPCWSTR)]
+        wc = WNDCLASSW()
+        wc.lpfnWndProc = self._proc
+        wc.hInstance = hinst
+        wc.lpszClassName = TRAY_CLASS
+        u32.RegisterClassW(ctypes.byref(wc))
+        self.hwnd = u32.CreateWindowExW(0, TRAY_CLASS, f"{APP_NAME} tray {APP_DIR}", 0, 0, 0, 0, 0,
+                                        None, None, hinst, None)
+        self.taskbar_created = u32.RegisterWindowMessageW("TaskbarCreated")
+        sm = u32.GetSystemMetrics
+        self.hicon = u32.LoadImageW(None, self.icon_path, 1, sm(49), sm(50), 0x10)   # IMAGE_ICON, LR_LOADFROMFILE
+        self.hbig = u32.LoadImageW(None, self.icon_path, 1, sm(11), sm(12), 0x10)    # large, for notifications
+        self._add()
+        self.ready.set()
+        msg = wt.MSG()
+        while u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            u32.TranslateMessage(ctypes.byref(msg))
+            u32.DispatchMessageW(ctypes.byref(msg))
+        for h in (self.hicon, self.hbig):
+            if h:
+                u32.DestroyIcon(h)
+
+    def _wndproc(self, hwnd, msg, wparam, lparam):
+        u32 = self.u32
+        try:
+            if msg == self.WM_TRAY:
+                event = lparam & 0xFFFF
+                if event in (0x0202, 0x0203):                 # left click / double click
+                    self.app.call_soon(self.app.show_window)
+                elif event == 0x0205:                         # right click
+                    self._menu()
+                elif event == 0x0405:                         # notification clicked
+                    self.app.call_soon(self.app.show_window)
+                return 0
+            if msg == self.WM_REFRESH:
+                self.s32.Shell_NotifyIconW(1, ctypes.byref(self._nid(0x04)))      # NIM_MODIFY tip
+                return 0
+            if msg == self.WM_BALLOON:
+                with self.lock:
+                    b, self.balloon = self.balloon, None
+                if b:
+                    nid = self._nid(0x10)                                         # NIF_INFO
+                    nid.szInfoTitle, nid.szInfo = b
+                    if self.hbig:                          # NIIF_USER | NIIF_LARGE_ICON needs a large icon
+                        nid.dwInfoFlags, nid.hBalloonIcon = 0x04 | 0x20, self.hbig
+                    else:
+                        nid.dwInfoFlags, nid.hBalloonIcon = 0x04, self.hicon
+                    self.last_notify_ok = bool(self.s32.Shell_NotifyIconW(1, ctypes.byref(nid)))
+                return 0
+            if msg == self.WM_SHOWAPP:
+                self.app.call_soon(self.app.show_window)
+                return 0
+            if msg == self.taskbar_created:                   # Explorer restarted: put the icon back
+                self._add()
+                return 0
+            if msg == 0x0010:                                 # WM_CLOSE
+                u32.DestroyWindow(hwnd)
+                return 0
+            if msg == 0x0002:                                 # WM_DESTROY
+                self.s32.Shell_NotifyIconW(2, ctypes.byref(self._nid(0)))        # NIM_DELETE
+                u32.PostQuitMessage(0)
+                return 0
+        except Exception:
+            pass
+        return u32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    def _menu(self):
+        u32, wt = self.u32, self.wt
+        with self.lock:
+            items = list(self.menu_items)
+        menu = u32.CreatePopupMenu()
+        actions = {}
+        for n, (label, action, flags) in enumerate(items, start=1):
+            if action is None and not label:
+                u32.AppendMenuW(menu, 0x0800, 0, None)                            # MF_SEPARATOR
+            else:
+                u32.AppendMenuW(menu, flags | (0x0001 if action is None else 0), n, label)  # MF_GRAYED if no action
+                actions[n] = action
+        u32.SetMenuDefaultItem(menu, 1, 0)
+        pt = wt.POINT()
+        u32.GetCursorPos(ctypes.byref(pt))
+        u32.SetForegroundWindow(self.hwnd)
+        cmd = u32.TrackPopupMenu(menu, 0x0100 | 0x0080 | 0x0002, pt.x, pt.y, 0, self.hwnd, None)
+        u32.PostMessageW(self.hwnd, 0, 0, 0)                                      # WM_NULL (menu quirk)
+        u32.DestroyMenu(menu)
+        if cmd and actions.get(cmd):
+            self.app.call_soon(actions[cmd])
+
+
+class SingleInstance:
+    """One Gamehost per folder (Windows): a second copy brings the first one to the front instead."""
+
+    def __init__(self):
+        import hashlib
+        self.handle = None
+        self.name = "Local\\IFL-Gamehost-" + hashlib.sha1(os.path.normcase(APP_DIR).encode()).hexdigest()[:16]
+
+    def acquire(self, wait=0.0):
+        k32 = ctypes.windll.kernel32
+        k32.CreateMutexW.restype = ctypes.c_void_p
+        end = time.time() + wait
+        while True:
+            h = k32.CreateMutexW(None, False, self.name)
+            if h and k32.GetLastError() != 183:          # ERROR_ALREADY_EXISTS
+                self.handle = h
+                return True
+            if h:
+                k32.CloseHandle(ctypes.c_void_p(h))
+            if time.time() >= end:
+                return False
+            time.sleep(0.25)
+
+    def release(self):
+        if self.handle:
+            ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(self.handle))
+            self.handle = None
+
+    @staticmethod
+    def wake_other():
+        u32 = ctypes.windll.user32
+        u32.FindWindowW.restype = ctypes.c_void_p
+        hwnd = u32.FindWindowW(TRAY_CLASS, f"{APP_NAME} tray {APP_DIR}")
+        if hwnd:
+            u32.PostMessageW(ctypes.c_void_p(hwnd), TrayIcon.WM_SHOWAPP, 0, 0)
+        return bool(hwnd)
+
+
 # ---------------------------------------------------------------- main window
 
 class App:
-    def __init__(self, root, minimized=False):
+    def __init__(self, root, minimized=False, single=None):
         self.root = root
+        self.single = single            # the SingleInstance lock, released before a restart
+        self.tray = None
         self.cfg, cfg_error = load_config()
         self.look = Look(root, self.cfg["settings"].get("theme", "dark"))
         self.instances = {}
@@ -1586,9 +1830,14 @@ class App:
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.after(100, self.drain_events)
         root.after(1000, self.tick)
+        self.start_tray()
+        root.bind("<Destroy>", lambda e: e.widget is root and self.stop_tray())
 
         if minimized:
-            root.iconify()
+            if self.tray:
+                root.withdraw()
+            else:
+                root.iconify()
         if cfg_error:
             root.after(300, lambda: self.alert("Settings file", cfg_error, tone="warn"))
         for inst in self.instances.values():
@@ -1972,6 +2221,7 @@ class App:
         total = len(self.instances)
         self.chip.set(text=f"{live} of {total} live" if total else "No servers",
                       dot="good" if live else "muted")
+        self.update_tray()
 
     def _make_tile(self, sid):
         L, P, px = self.look, self.look.P, self.look.px
@@ -2443,11 +2693,14 @@ class App:
             if inst.cfg.get("auto_restart") and not self.closing:
                 if len(inst.restart_times) >= 5:
                     self.meta(inst, "Crashed 5 times in 2 minutes; not restarting again. Check the log above.")
+                    self.tray_notify(f"{inst.cfg['name']} stopped", "It crashed 5 times in 2 minutes, so Gamehost "
+                                     "stopped restarting it. Open Gamehost to see its console.")
                 else:
                     inst.restart_times.append(now)
                     inst.state = "restarting"
                     self.meta(inst, "Restarting in 3 seconds…")
                     inst.restart_job = self.root.after(3000, lambda: self._auto_restart(inst))
+                    self.tray_notify(f"{inst.cfg['name']} crashed", "Gamehost is restarting it.")
         self.refresh_all()
 
     def _auto_restart(self, inst):
@@ -2589,6 +2842,8 @@ class App:
     # ------------------------------------------------------------ importing existing servers
     def startup_checks(self):
         """On a first launch, offer to import leagues already on this PC, then to download Gamecast."""
+        if self.window_hidden():
+            return
         if self.instances:
             return self._maybe_offer_download()
 
@@ -2833,10 +3088,91 @@ class App:
         out(f"Installed in {gdir}. Data folders were not touched.")
         return True
 
-    # ------------------------------------------------------------ closing
+    # ------------------------------------------------------------ tray and closing
+    def start_tray(self):
+        ico = os.path.join(ASSET_DIR, "IFL.ico")
+        if not IS_WIN or not os.path.isfile(ico):
+            return
+        try:
+            self.tray = TrayIcon(self, ico)
+        except Exception:
+            self.tray = None
+        self.update_tray()
+
+    def stop_tray(self):
+        if self.tray:
+            self.tray.stop()
+            self.tray = None
+
+    def window_hidden(self):
+        try:
+            return self.root.state() in ("withdrawn", "iconic")
+        except tk.TclError:
+            return True
+
+    def show_window(self):
+        self.root.deiconify()
+        self.root.state("normal")
+        self.root.lift()
+        self.root.attributes("-topmost", True)
+        self.root.after(200, lambda: self.root.attributes("-topmost", False))
+        self.root.focus_force()
+
+    def hide_to_tray(self):
+        self.root.withdraw()
+        st = self.cfg["settings"]
+        if not st.get("tray_hint_shown"):
+            st["tray_hint_shown"] = True
+            self.save()
+            self.tray.notify("Gamehost is still running",
+                             "Your servers keep running. Click the IFL icon to open Gamehost, "
+                             "or right-click it to quit.")
+
+    def update_tray(self):
+        """Keep the tray tooltip and menu in step with the servers."""
+        if not self.tray:
+            return
+        insts = list(self.instances.values())
+        live = sum(1 for i in insts if i.state == "running")
+        tip = f"{APP_NAME} — {live} of {len(insts)} live" if insts else f"{APP_NAME} — no servers"
+        items = [("Open Gamehost", self.show_window, 0), ("", None, 0)]
+        for i in insts:
+            ver = self.server_version(i.cfg)[0]
+            label = f"{i.cfg['name']}  ·  {ver}  ·  {self.status_text(i)}"
+            if i.state == "running":
+                items.append((f"{label}  —  open in browser", lambda i=i: self.open_browser(i), 0))
+            elif i.state in ("stopped", "crashed"):
+                items.append((f"{label}  —  start", lambda i=i: self.start(i, quiet=True), 0))
+            else:
+                items.append((label, None, 0))
+        if insts:
+            items.append(("", None, 0))
+        anyrun = any(i.state in ("starting", "running", "restarting") for i in insts)
+        anystopped = any(i.state in ("stopped", "crashed") for i in insts)
+        items.append(("Start all servers", self.start_all if anystopped else None, 0))
+        items.append(("Stop all servers", self.stop_all if anyrun else None, 0))
+        items.append(("", None, 0))
+        if self.update_info:
+            items.append((f"Update to Gamehost {version_str(self.update_info['version'])}…",
+                          lambda: (self.show_window(), self.update_now()), 0))
+        items.append(("Quit Gamehost", self.quit_app, 0))
+        self.tray.set_state(tip, items)
+
+    def tray_notify(self, title, text):
+        """A desktop notification, only while the window is hidden (the window shows it otherwise)."""
+        if self.tray and self.window_hidden():
+            self.tray.notify(title, text)
+
     def on_close(self):
+        if self.tray and self.cfg["settings"].get("close_to_tray", True):
+            self.hide_to_tray()
+        else:
+            self.quit_app()
+
+    def quit_app(self):
         running = [i for i in self.instances.values() if i.alive]
         if running:
+            self.show_window()
             if not self.confirm("Stop servers and exit?",
                                 f"{len(running)} server(s) are running. Stop them and exit?\n\n"
                                 "Each league is saved before it stops.", yes="Stop and exit"):
@@ -2891,6 +3227,9 @@ class App:
         if newer and (manual or info["tag"] != self.cfg["settings"].get("skip_version")):
             self.update_info = info
             self.show_banner()
+            self.update_tray()
+            self.tray_notify("Gamehost update available",
+                             f"Gamehost {version_str(info['version'])} is out. Open Gamehost to update.")
         elif manual:
             self.alert("Gamehost is up to date", f"You have Gamehost {APP_VERSION}, the newest release.",
                        tone="good")
@@ -2992,9 +3331,12 @@ class App:
         if IS_WIN:
             pyw = os.path.join(os.path.dirname(exe), "pythonw.exe")
             exe = pyw if os.path.exists(pyw) else exe
-        cmd = [exe, os.path.join(APP_DIR, "gamehost.pyw")]
+        cmd = [exe, os.path.join(APP_DIR, "gamehost.pyw"), "--restarted"]
 
         def relaunch():
+            self.stop_tray()
+            if self.single:
+                self.single.release()
             flags = (0x00000008 | NEW_GROUP) if IS_WIN else 0     # DETACHED_PROCESS
             subprocess.Popen(cmd, cwd=APP_DIR, close_fds=True, creationflags=flags,
                              start_new_session=not IS_WIN)
@@ -3031,9 +3373,15 @@ def main():
         except (AttributeError, OSError):
             pass
     apply_pending_updates(APP_DIR)
+    single = None
+    if IS_WIN:
+        single = SingleInstance()
+        if not single.acquire(wait=20 if "--restarted" in sys.argv else 0):
+            SingleInstance.wake_other()          # already running: bring that window up instead
+            return
     load_private_fonts()
     root = tk.Tk()
-    App(root, minimized="--minimized" in sys.argv)
+    App(root, minimized="--minimized" in sys.argv, single=single)
     root.mainloop()
 
 
