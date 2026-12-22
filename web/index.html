@@ -33,6 +33,10 @@
 
 <main id="panel" hidden>
   <p id="offline" class="banner" role="alert" hidden>Can't reach Gamehost. Trying again…</p>
+  <div id="container-note" class="banner" role="status" hidden>
+    <p></p>
+    <button id="container-note-close">Close</button>
+  </div>
   <section class="card" id="task" hidden>
     <div class="bar"><h2 id="task-title"></h2><button id="task-close">Close</button></div>
     <pre id="task-log" tabindex="0" aria-label="Download progress"></pre>
@@ -94,10 +98,54 @@
       <small>How long a server gets to save its league before it is force-closed</small></label>
     <h3>Gamecast versions</h3>
     <div id="versions"></div>
+    <div id="container-row" hidden>
+      <h3>Docker container</h3>
+      <div class="version"><span></span><button type="button" id="container-open">Change…</button></div>
+    </div>
     <p class="error" role="alert"></p>
     <div class="bar end">
       <button type="button" data-close>Cancel</button>
       <button class="primary">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="container-dialog">
+  <form id="container-form">
+    <h2>Docker container</h2>
+    <p class="hint">Saving restarts Gamehost. If the new settings don't work, it goes back to the ones it had.</p>
+    <h3>Ports</h3>
+    <div class="pair">
+      <label>First league port <input name="league_from" type="number" min="1024" max="65535" required></label>
+      <label>Last league port <input name="league_to" type="number" min="1024" max="65535" required></label>
+    </div>
+    <small id="league-count"></small>
+    <label>Panel port <input name="panel_port" type="number" min="1" max="65535" required></label>
+    <h3>Panel</h3>
+    <label>New panel password <input name="password" type="password" autocomplete="new-password" maxlength="200">
+      <small>Leave empty to keep the current one</small></label>
+    <label>Time zone <input name="tz" list="zones" required spellcheck="false">
+      <small>For game times, like America/New_York</small></label>
+    <datalist id="zones"></datalist>
+    <label class="check"><input name="at_boot" type="checkbox"> Start Gamehost when Docker starts, and if it crashes</label>
+    <details>
+      <summary>Limits and network</summary>
+      <div class="pair">
+        <label>Memory limit (MB) <input name="memory" type="number" min="0" required>
+          <small>0 = no limit</small></label>
+        <label>CPU limit (cores) <input name="cpus" type="number" min="0" step="0.01" required>
+          <small>0 = no limit</small></label>
+      </div>
+      <label>Time to shut down (seconds) <input name="stop_grace" type="number" min="10" max="600" required>
+        <small>How long Docker waits for the leagues to save before it kills Gamehost</small></label>
+      <label>Panel address <input name="panel_bind" spellcheck="false" placeholder="Every network">
+        <small>127.0.0.1 = only the computer running Docker, for use behind a reverse proxy</small></label>
+      <label>League address <input name="league_bind" spellcheck="false" placeholder="Every network"></label>
+    </details>
+    <p class="error" role="alert"></p>
+    <div class="bar end">
+      <button type="button" data-close>Cancel</button>
+      <button class="primary">Save and restart</button>
     </div>
   </form>
 </dialog>

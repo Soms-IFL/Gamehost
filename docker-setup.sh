@@ -65,21 +65,23 @@ while :; do
 done
 set_env TZ "${a:-$tz}"
 
+leagues="$(get_env LEAGUE_PORTS)"; leagues="${leagues:-3000-3009}"      # chosen in the panel
+league_from="${leagues%-*}"; league_to="${leagues#*-}"
 port="$(get_env PANEL_PORT)"; port="${port:-8080}"
 if [ -z "$running" ]; then
   while port_used "$port"; do port=$((port + 1)); done
 fi
 while :; do
   a="$(ask "Port for the panel [$port]: ")"; a="${a:-$port}"
-  if [[ "$a" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$a" -le 65535 ] && { [ "$a" -lt 3000 ] || [ "$a" -gt 3009 ]; }; then break; fi
-  say "Use a number from 1 to 65535 that isn't 3000-3009 (the leagues use those)."
+  if [[ "$a" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$a" -le 65535 ] && { [ "$a" -lt "$league_from" ] || [ "$a" -gt "$league_to" ]; }; then break; fi
+  say "Use a number from 1 to 65535 that isn't $leagues (the leagues use those)."
 done
 port="$a"
 set_env PANEL_PORT "$port"
 
 if [ -z "$running" ]; then
-  for p in {3000..3009}; do
-    port_used "$p" && die "Port $p is in use, and the leagues need 3000-3009. Stop the program using it (perhaps a league you already host), then run this again."
+  for ((p = league_from; p <= league_to; p++)); do
+    port_used "$p" && die "Port $p is in use, and the leagues need $leagues. Stop the program using it (perhaps a league you already host), then run this again."
   done
 fi
 

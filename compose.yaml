@@ -1,20 +1,54 @@
 # docker compose up -d --build     then open http://<this computer>:8080
+# Change ports and limits in the panel (Settings, Docker container) or in a file called .env next to
+# this one, not here. README.md lists the settings.
 services:
   gamehost:
     build: .
     image: ifl-gamehost
-    restart: unless-stopped
+    restart: "${RESTART_POLICY:-unless-stopped}"
     ports:
-      - "${PANEL_PORT:-8080}:8080"        # the Gamehost panel
-      - "3000-3009:3000-3009"             # the leagues; keep it the same as GAMEHOST_PORTS
+      - "${PANEL_BIND:-}${PANEL_PORT:-8080}:8080"                                   # the Gamehost panel
+      - "${LEAGUE_BIND:-}${LEAGUE_PORTS:-3000-3009}:${LEAGUE_PORTS:-3000-3009}"     # the leagues
+    mem_limit: "${MEMORY_LIMIT:-0}"       # 0: no limit
+    cpus: "${CPU_LIMIT:-0}"
     environment:
-      GAMEHOST_PORTS: "3000-3009"
-      # Set these in a file called .env next to this one
+      GAMEHOST_PORTS: "${LEAGUE_PORTS:-3000-3009}"
       GAMEHOST_PASSWORD: "${GAMEHOST_PASSWORD:-}"   # empty: one is made up and shown in the log
       TZ: "${TZ:-UTC}"                    # game times are in this time zone, e.g. America/New_York
+      # What the panel's container settings show
+      GAMEHOST_CONTROL: /control
+      PANEL_PORT: "${PANEL_PORT:-8080}"
+      PANEL_BIND: "${PANEL_BIND:-}"
+      LEAGUE_BIND: "${LEAGUE_BIND:-}"
+      MEMORY_LIMIT: "${MEMORY_LIMIT:-0}"
+      CPU_LIMIT: "${CPU_LIMIT:-0}"
+      RESTART_POLICY: "${RESTART_POLICY:-unless-stopped}"
+      STOP_GRACE: "${STOP_GRACE:-45s}"
     volumes:
       - gamehost-data:/data
-    stop_grace_period: 45s                # time for every league to save
+      - control-request:/control/request
+      - control-status:/control/status:ro
+    stop_grace_period: "${STOP_GRACE:-45s}"         # time for every league to save
+
+  # Applies the container settings chosen in the panel: a container can't change its own ports. It
+  # controls Docker, so it has no network and takes only the settings docker-helper.sh checks. The
+  # panel itself never touches Docker. Delete this service to change settings only in .env.
+  helper:
+    image: docker:28-cli
+    restart: unless-stopped
+    init: true
+    depends_on: [gamehost]                # its image sets who may write to control-request
+    network_mode: none
+    security_opt:
+      - label:disable                     # lets it use Docker's socket under SELinux
+    entrypoint: ["sh", "/project/docker-helper.sh"]
+    volumes:
+      - "${DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock"
+      - .:/project                        # for compose.yaml and .env
+      - control-request:/control/request:ro
+      - control-status:/control/status
 
 volumes:
   gamehost-data:
+  control-request:
+  control-status:

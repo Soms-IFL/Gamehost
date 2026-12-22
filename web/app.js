@@ -1,6 +1,6 @@
 'use strict';
 const $ = id => document.getElementById(id);
-let state = null, selected = null, boot = '', next = 0, timer = null, closedTask = '', editing = null;
+let state = null, selected = null, boot = '', next = 0, timer = null, closedTask = '', editing = null, moving = '';
 
 // ---------------------------------------------------------------- talking to Gamehost
 async function request(path, options) {
@@ -133,6 +133,7 @@ function render() {
     const text = task.lines.join('\n').trim();
     if ($('task-log').textContent !== text) { $('task-log').textContent = text; $('task-log').scrollTop = 1e9; }
   }
+  renderContainer(state.container);
   document.querySelectorAll('#versions button').forEach(b => { b.disabled = !!task && task.state === 'running'; });
 }
 
@@ -246,6 +247,9 @@ $('settings-open').onclick = () => run(async () => {
   sform.elements.source.value = s.source;
   sform.elements.stop_timeout.value = s.stop_timeout;
   sform.querySelector('.error').textContent = '';
+  const c = s.container;
+  $('container-row').hidden = !c;
+  if (c) $('container-row').querySelector('span').textContent = `Leagues on ports ${c.LEAGUE_PORTS} · panel on ${c.PANEL_PORT}`;
   $('versions').replaceChildren(...Object.entries(state.versions).map(([k, v]) => {
     const row = el('div', 'version'), b = el('button', '', v.installed ? 'Update' : 'Install');
     b.type = 'button';
@@ -267,6 +271,73 @@ sform.onsubmit = async e => {
     sform.querySelector('.error').textContent = err.message;
   }
 };
+
+// ---------------------------------------------------------------- the Docker container's settings
+const cform = $('container-form'), cfield = cform.elements;
+$('container-open').onclick = () => run(async () => {
+  const { config, zones } = await act('get_container');
+  $('settings-dialog').close();
+  $('zones').replaceChildren(...zones.map(z => new Option(z, z)));
+  for (const f of cfield) {
+    if (!f.name) continue;
+    if (f.type === 'checkbox') f.checked = config[f.name]; else f.value = config[f.name];
+  }
+  cform.querySelector('.error').textContent = '';
+  cform.querySelector('details').open = false;
+  countPorts();
+  $('container-dialog').showModal();
+});
+function countPorts() {
+  const n = cfield.league_to.value - cfield.league_from.value + 1;
+  $('league-count').textContent = n > 0 ? `Room for ${n} league${n === 1 ? '' : 's'}, one port each` : '';
+}
+cfield.league_from.oninput = cfield.league_to.oninput = countPorts;
+cform.addEventListener('invalid', e => {
+  if (cform.querySelector('details').contains(e.target)) cform.querySelector('details').open = true;
+}, true);
+
+cform.onsubmit = async e => {
+  e.preventDefault();
+  const error = cform.querySelector('.error'), config = {};
+  error.textContent = '';
+  for (const f of cfield) if (f.name) config[f.name] = f.type === 'checkbox' ? f.checked : f.value;
+  const send = async confirmed => {
+    try { return await act('save_container', { config, confirmed }); } catch (err) {
+      if (!err.confirm) throw err;
+      return await say(err.confirm, { yes: 'Save and restart', no: 'Go back' }) ? send(true) : null;
+    }
+  };
+  try {
+    const saved = await send(false);
+    if (!saved) return;
+    $('container-dialog').close();
+    if (saved.unchanged) return;
+    // Behind a reverse proxy the address in the browser stays as it is.
+    const here = location.port || (location.protocol === 'https:' ? '443' : '80');
+    moving = saved.panel_port !== saved.old_port && here === saved.old_port
+      ? `${location.protocol}//${location.hostname}:${saved.panel_port}/` : '';
+    poll();
+  } catch (err) { if (!err.signedOut) error.textContent = err.message; }
+};
+
+function renderContainer(c) {
+  const note = $('container-note'), closed = localStorage.getItem('gamehost-container');
+  if (!c || !c.id || (c.state !== 'applying' && closed === c.id)) { note.hidden = true; return; }
+  const text = note.querySelector('p');
+  text.textContent = {
+    applying: 'Restarting with the new container settings. This can take a minute or two.',
+    done: 'The new container settings are in use.',
+    failed: "The new container settings didn't work. " + c.message,
+  }[c.state];
+  if (c.state === 'applying' && moving) {
+    const link = el('a', '', moving);
+    link.href = moving;
+    text.append(' The panel moves to ', link, '. If that never answers, come back to this address.');
+  }
+  $('container-note-close').hidden = c.state === 'applying';
+  $('container-note-close').onclick = () => { localStorage.setItem('gamehost-container', c.id); note.hidden = true; };
+  note.hidden = false;
+}
 
 // ---------------------------------------------------------------- theme
 const setTheme = light => document.documentElement.classList.toggle('light', light);

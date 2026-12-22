@@ -15,6 +15,9 @@ COPY web ./web
 RUN mkdir /data && chown node:node /data
 VOLUME /data
 
+# How the panel hands container settings to docker-helper.sh (see compose.yaml)
+RUN mkdir -p /control/request /control/status && chown node:node /control/request && chmod 700 /control/request
+
 ENV GAMEHOST_DATA=/data \
     GAMEHOST_HOST=0.0.0.0 \
     GAMEHOST_PORT=8080 \

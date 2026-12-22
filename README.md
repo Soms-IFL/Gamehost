@@ -48,7 +48,19 @@ The Docker image has no window. It serves a web panel where you add, start, stop
 - **Windows:** double-click **`Docker Setup.bat`**
 - **Linux or macOS:** `bash docker-setup.sh`
 
-It offers to install Docker if it's missing (on macOS it links to the download), asks for a panel password, time zone and port, starts Gamehost, and shows the address to open. Sign in there and choose **Add server**. Your answers are saved in `.env`; run the script again to change them.
+It offers to install Docker if it's missing (on macOS it links to the download), asks for a panel password, time zone and port, starts Gamehost, and shows the address to open. Sign in there and choose **Add server**. Your answers are saved in `.env`; run the script again to change them, or change them in the panel.
+
+### Ports and other container settings
+
+In the panel, open **Settings** and choose **Change…** under **Docker container**. There you can set:
+
+- the ports leagues may use, for example 4000 to 4050 (up to 200 ports)
+- the panel's port, password and time zone
+- memory and CPU limits, the time allowed for shutting down, whether Gamehost starts with Docker, and the addresses the ports are open on
+
+Saving stops the leagues safely and restarts Gamehost with the new settings, so sign in again afterwards. Servers on a port that is no longer available move to one that is; the panel lists the moves before you confirm. If Docker can't use the settings, for example because another program has one of the ports, Gamehost goes back to the ones it had and shows why.
+
+A container can't change its own ports, so a second small container, `helper`, does it. It can control Docker, which amounts to full control of the computer, so it has no network access and accepts only the settings above. The panel can't reach Docker itself. If you'd rather not run it, delete the `helper` service from `compose.yaml` and use `.env` as below. With rootless Docker, set `DOCKER_SOCK` in `.env` to your socket, such as `/run/user/1000/docker.sock`.
 
 ### Setting it up by hand
 
@@ -59,15 +71,21 @@ docker compose logs gamehost
 
 The log shows the panel's password. Open `http://<the computer's address>:8080`, sign in and choose **Add server**. Gamehost downloads Gamecast the first time a server needs it. Leagues are on ports 3000 to 3009, for example `http://<the computer's address>:3000`.
 
-To change the defaults, put any of these in a file called `.env` next to `compose.yaml`, then run `docker compose up -d` again:
+The panel keeps its container settings in a file called `.env` next to `compose.yaml`. You can also edit it yourself, then run `docker compose up -d` again:
 
 | Setting | What it does |
 | --- | --- |
 | `GAMEHOST_PASSWORD=…` | Your own panel password |
 | `TZ=America/New_York` | The time zone for game times (UTC if unset) |
 | `PANEL_PORT=9000` | The panel's port, if 8080 is taken |
+| `LEAGUE_PORTS=4000-4050` | The ports leagues may use (3000-3009 if unset). It can't include 8080 or the panel's port |
+| `PANEL_BIND=127.0.0.1:` | Open the panel only on this address, with a colon after it (every address if unset) |
+| `LEAGUE_BIND=127.0.0.1:` | The same for the leagues |
+| `MEMORY_LIMIT=2048m` | The most memory Gamehost and its leagues may use (`0`: no limit) |
+| `CPU_LIMIT=1.5` | The most CPU cores they may use (`0`: no limit) |
+| `STOP_GRACE=45s` | How long Docker waits for the leagues to save when it stops Gamehost |
+| `RESTART_POLICY=no` | Don't start Gamehost with Docker or after a crash |
 
-- **More than ten leagues:** change `3000-3009` in both places in `compose.yaml`. The two port numbers of a league must stay the same, because the panel's **Open league** links use them.
 - **After a reboot:** Docker starts Gamehost again, and Gamehost starts the servers with "Start this server when Gamehost starts" ticked (on for new servers).
 - **Your data** (leagues, settings, logs and Gamecast) is in the `gamehost-data` volume, at `/data` in the container. Rebuilding or `docker compose down` keeps it; `docker compose down -v` deletes it. To back it up, stop the servers and run `docker compose cp gamehost:/data ./gamehost-backup`.
 - **Bringing in an existing league:** stop it where it runs now, then copy its data folder in and make it writable:
@@ -79,7 +97,7 @@ To change the defaults, put any of these in a file called `.env` next to `compos
 
   Then add a server with the league's Gamecast version, and under **More settings** set **Data folder** to `/data/servers/my-league`.
 - **Updating Gamehost:** `git pull`, then `docker compose up -d --build`. Each league is saved before the container stops. Update Gamecast from the panel's **Settings**.
-- **Stopping:** Docker allows 45 seconds (`stop_grace_period`). Raise it if you raise the panel's stop timeout above 40.
+- **Stopping:** Docker allows 45 seconds. Raise **Time to shut down** in the container settings if you need a stop timeout above 40.
 
 ### On the internet
 
@@ -94,7 +112,7 @@ league.example.com {
 }
 ```
 
-Then change the panel's line in `compose.yaml` to `"127.0.0.1:${PANEL_PORT:-8080}:8080"`, so it can only be reached through the proxy. Ports that Docker publishes can bypass firewalls such as ufw, so don't rely on one to hide the panel. The panel's **Open league** links use the league's port, not its domain.
+Then set **Panel address** to `127.0.0.1` in the panel's [container settings](#ports-and-other-container-settings), under **Limits and network**, so it can only be reached through the proxy. Ports that Docker publishes can bypass firewalls such as ufw, so don't rely on one to hide the panel. The panel's **Open league** links use the league's port, not its domain.
 
 Behind a proxy (and with Docker Desktop), Gamecast can see all visitors as one address, so they share the **API rate limit**. Raise it if visitors get rate-limit errors.
 
@@ -180,6 +198,7 @@ The window is styled after the Gamecast site: its navy dark theme, Inter and Bar
 | `gamehost_core.py` | Runs the servers and downloads Gamecast; shared by the desktop app and the web panel |
 | `gamehost_web.py` / `web\` | The web panel |
 | `Dockerfile` / `compose.yaml` | The Docker image and how to run it |
+| `docker-helper.sh` | Applies the container settings chosen in the web panel |
 | `Docker Setup.bat` / `docker-setup.ps1` / `docker-setup.sh` | Set up the Docker version for you, on Windows / Linux and macOS |
 | `assets\` | The IFL crest (SVG, and an .ico for the tray) and the Inter / Barlow Condensed fonts (SIL Open Font License), loaded privately so nothing needs installing |
 | `IFL Gamehost.bat` / `gamehost.sh` | Launchers for Windows / Linux |

@@ -80,22 +80,25 @@ while ($true) {
 if ($answer) { $zone = $answer }
 Set-Setting 'TZ' $zone
 
+$leagues = Get-Setting 'LEAGUE_PORTS'      # chosen in the panel
+if ($leagues -notmatch '^\d+-\d+$') { $leagues = '3000-3009' }
+[int]$leagueFrom, [int]$leagueTo = $leagues -split '-'
 $port = Get-Setting 'PANEL_PORT'
 if (-not $port) { $port = '8080' }
 if (-not $running) { while (Test-PortUsed ([int]$port)) { $port = [string]([int]$port + 1) } }
 while ($true) {
     $answer = Read-Host "Port for the panel [$port]"
     if (-not $answer) { $answer = $port }
-    if ($answer -match '^[1-9][0-9]{0,4}$' -and [int]$answer -le 65535 -and ([int]$answer -lt 3000 -or [int]$answer -gt 3009)) { break }
-    Write-Host "Use a number from 1 to 65535 that isn't 3000-3009 (the leagues use those)."
+    if ($answer -match '^[1-9][0-9]{0,4}$' -and [int]$answer -le 65535 -and ([int]$answer -lt $leagueFrom -or [int]$answer -gt $leagueTo)) { break }
+    Write-Host "Use a number from 1 to 65535 that isn't $leagues (the leagues use those)."
 }
 $port = $answer
 Set-Setting 'PANEL_PORT' $port
 
 if (-not $running) {
-    foreach ($p in 3000..3009) {
+    foreach ($p in $leagueFrom..$leagueTo) {
         if (Test-PortUsed $p) {
-            Stop-Setup "Port $p is in use, and the leagues need 3000-3009. Stop the program using it (perhaps a league in the Gamehost app), then run this again."
+            Stop-Setup "Port $p is in use, and the leagues need $leagues. Stop the program using it (perhaps a league in the Gamehost app), then run this again."
         }
     }
 }

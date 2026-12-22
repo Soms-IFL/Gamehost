@@ -10,17 +10,22 @@ Settings come from environment variables:
   GAMEHOST_PORT       port the panel listens on (default 8080)
   GAMEHOST_PORTS      ports leagues may use, e.g. 3000-3009 (default: any)
   GAMEHOST_DATA       folder for settings, leagues, logs and Gamecast (default: this folder)
+
+compose.yaml also sets GAMEHOST_CONTROL, and the settings in Container below, so that the panel can
+change its container's ports and limits.
 """
 
 import hashlib
 import heapq
 import hmac
 import http.server
+import ipaddress
 import itertools
 import json
 import os
 import posixpath
 import queue
+import re
 import secrets
 import signal
 import sys
@@ -28,6 +33,7 @@ import threading
 import time
 import traceback
 import urllib.parse
+import zoneinfo
 
 from gamehost_core import (
     APP_DIR, APP_NAME, APP_VERSION, SERVER_DEFAULTS, SOURCES, STATE_DIR, STATE_LABEL, VERSIONS,
@@ -62,6 +68,17 @@ def parse_ports(text):
     return sorted(ports) or None
 
 
+def move_ports(servers, ports, panel_port):
+    """New ports, by server id, for the servers whose port isn't one of ports. None if they don't fit."""
+    taken = {s["port"] for s in servers} | {panel_port}
+    free = (p for p in ports if p not in taken)
+    moves = {}
+    for s in sorted(servers, key=lambda s: s["port"]):
+        if s["port"] not in ports:
+            moves[s["id"]] = next(free, None)
+    return None if None in moves.values() else moves
+
+
 def inside_state_dir(path):
     try:
         root = os.path.realpath(STATE_DIR)
@@ -86,6 +103,146 @@ class Task:
             print("\n".join(self.lines[-20:]), flush=True)
 
 
+class Container:
+    """The Docker container's own settings: ports, limits and so on.
+
+    A container can't change these about itself, so the panel leaves a request for docker-helper.sh,
+    which writes them to .env and recreates the container. See that script for the files."""
+
+    MAX_PORTS = 200                      # Docker runs a process or two for every published port
+
+    def __init__(self, folder, panel_port):
+        self.request = os.path.join(folder, "request", "request")
+        self.status = os.path.join(folder, "status")
+        self.inside_port = panel_port    # the panel's port inside the container, whatever is published
+        self.env = {k: os.environ.get(k, "") for k in (
+            "PANEL_PORT", "PANEL_BIND", "LEAGUE_BIND", "TZ", "STOP_GRACE", "MEMORY_LIMIT", "CPU_LIMIT",
+            "RESTART_POLICY")}
+        self.env["LEAGUE_PORTS"] = os.environ.get("GAMEHOST_PORTS", "")
+
+    def helper_ready(self):
+        try:
+            return time.time() - os.path.getmtime(os.path.join(self.status, "alive")) < 15
+        except OSError:
+            return False
+
+    def last(self):
+        """The last request as {id, state, message}, or None. Its file goes once it has been dealt with."""
+        try:
+            with open(os.path.join(self.status, "result"), encoding="utf-8", errors="replace") as f:
+                first, _, message = f.read(4000).partition("\n")
+                old = time.time() - os.fstat(f.fileno()).st_mtime > 3600
+            rid, _, state = first.partition(" ")
+            result = {"id": rid, "state": state, "message": message.strip()}
+        except OSError:
+            result, old = None, True
+        try:
+            with open(self.request, encoding="utf-8") as f:
+                rid = f.readline().strip().removeprefix("ID=")
+        except OSError:
+            return None if old else result
+        if result and result["id"] == rid:
+            if result["state"] in ("done", "failed"):
+                self.forget()            # it can hold the new password
+            return result
+        return {"id": rid, "state": "applying", "message": ""}
+
+    def forget(self):
+        try:
+            os.remove(self.request)
+        except OSError:
+            pass
+
+    def form(self):
+        """The current settings, as the form shows them."""
+        env = self.env
+        lo, _, hi = env["LEAGUE_PORTS"].partition("-")
+        memory = re.fullmatch(r"(\d+)([bkmg]?)b?", env["MEMORY_LIMIT"].lower())
+        scale = {"": 1, "b": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3}
+        grace = re.fullmatch(r"(\d+)s", env["STOP_GRACE"])
+        return {
+            "panel_port": env["PANEL_PORT"], "panel_bind": env["PANEL_BIND"].rstrip(":"),
+            "league_from": lo, "league_to": hi or lo, "league_bind": env["LEAGUE_BIND"].rstrip(":"),
+            "tz": env["TZ"], "stop_grace": int(grace[1]) if grace else 45,
+            "memory": int(memory[1]) * scale[memory[2]] // 1024 ** 2 if memory else 0,
+            "cpus": env["CPU_LIMIT"] or "0", "at_boot": env["RESTART_POLICY"] != "no", "password": "",
+        }
+
+    def check(self, c, stop_timeout):
+        """Check the form. Returns the settings as .env has them; the password only if there is a new one."""
+        def text(key):
+            v = c.get(key, "")
+            if not isinstance(v, (str, int, float)):
+                raise Problem("The form has a value Gamehost can't use.")
+            return str(v).strip()
+
+        def number(key, label, lo, hi):
+            v = text(key)
+            if not re.fullmatch(r"[0-9]{1,7}", v) or not lo <= int(v) <= hi:
+                raise Problem(f"{label} must be a whole number from {lo} to {hi}.")
+            return int(v)
+
+        def address(key, label):
+            v = text(key)
+            try:
+                return f"{ipaddress.IPv4Address(v)}:" if v else ""
+            except ValueError:
+                raise Problem(f"{label} must be an IPv4 address of the computer running Docker, such as "
+                              "127.0.0.1, or empty.") from None
+
+        panel = number("panel_port", "The panel's port", 1, 65535)
+        lo = number("league_from", "The first league port", 1024, 65535)
+        hi = number("league_to", "The last league port", 1024, 65535)
+        if hi < lo:
+            raise Problem("The last league port is lower than the first.")
+        if hi - lo >= self.MAX_PORTS:
+            raise Problem(f"That's {hi - lo + 1} league ports. The most is {self.MAX_PORTS}.")
+        if lo <= panel <= hi:
+            raise Problem(f"The panel's port, {panel}, can't be one of the league ports.")
+        if lo <= self.inside_port <= hi:
+            raise Problem(f"The league ports can't include {self.inside_port}: the panel uses it inside the "
+                          "container.")
+        tz = text("tz")
+        zones = zoneinfo.available_timezones()
+        if not re.fullmatch(r"[A-Za-z0-9_+/-]{1,64}", tz) or (zones and tz not in zones):
+            raise Problem("Pick a time zone from the list, like America/New_York.")
+        grace = number("stop_grace", "Time to shut down", 10, 600)
+        if grace < stop_timeout + 5:
+            raise Problem(f"Time to shut down must be at least {stop_timeout + 5} seconds: the stop timeout "
+                          "in Settings plus 5, so every league can save.")
+        memory = number("memory", "Memory limit", 0, 4000000)
+        if 0 < memory < 256:
+            raise Problem("The memory limit must be at least 256 MB, or 0 for no limit.")
+        cpus = text("cpus")
+        most = os.cpu_count() or 1
+        if not re.fullmatch(r"[0-9]{1,3}(\.[0-9]{1,2})?", cpus) or not (
+                float(cpus) == 0 or 0.1 <= float(cpus) <= most):
+            raise Problem(f"The CPU limit must be from 0.1 to {most}, or 0 for no limit.")
+        new = {
+            "PANEL_PORT": str(panel), "PANEL_BIND": address("panel_bind", "The panel's address"),
+            "LEAGUE_PORTS": f"{lo}-{hi}", "LEAGUE_BIND": address("league_bind", "The leagues' address"),
+            "TZ": tz, "STOP_GRACE": f"{grace}s", "MEMORY_LIMIT": f"{memory}m" if memory else "0",
+            "CPU_LIMIT": f"{float(cpus):g}", "RESTART_POLICY": "unless-stopped" if c.get("at_boot") else "no",
+        }
+        password = c.get("password") or ""
+        if not isinstance(password, str) or len(password.encode("utf-8", "replace")) > 200 \
+                or any(ch in "'\\" or not ch.isprintable() for ch in password):
+            raise Problem("The panel password can't have ' or \\ in it, or be longer than 200 characters.")
+        if password:
+            new["GAMEHOST_PASSWORD"] = password
+        return new
+
+    def send(self, new):
+        """Leave a request for the helper. Returns its id."""
+        rid = secrets.token_hex(8)
+        tmp = self.request + ".new"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(f"ID={rid}\n" + "".join(f"{k}={v}\n" for k, v in new.items()))
+        os.replace(tmp, self.request)
+        return rid
+
+
 class WebManager(Manager):
     def __init__(self, ports=None, panel_port=None):
         super().__init__()
@@ -93,6 +250,8 @@ class WebManager(Manager):
             raise SystemExit(self.cfg_error)
         self.ports = ports
         self.panel_port = panel_port
+        folder = os.environ.get("GAMEHOST_CONTROL")
+        self.container = Container(folder, panel_port) if folder else None
         self.boot = secrets.token_hex(4)
         self.task = None
         self.notices = []
@@ -148,6 +307,8 @@ class WebManager(Manager):
     # ------------------------------------------------------------ main loop
     def run(self):
         """Run until stop_requested, then stop every server and return."""
+        self.fit_ports()
+        self.check_container()
         waiting = [i for i in self.instances.values() if i.cfg.get("autostart")]
         missing = sorted({i.cfg.get("version", "2.0") for i in waiting if self.needs_install(i.cfg)})
         for inst in waiting:
@@ -169,6 +330,23 @@ class WebManager(Manager):
         for inst in self.instances.values():
             if inst.alive:
                 inst.proc.kill()
+
+    def fit_ports(self):
+        """Move servers whose port isn't published (any more) to one that is."""
+        moves = self.ports and move_ports(self.cfg["servers"], self.ports, self.panel_port)
+        if moves is None:
+            print("There are more servers than league ports. Allow more ports.", flush=True)
+        for sid, port in (moves or {}).items():
+            inst = self.instances[sid]
+            self.meta(inst, f"Port {inst.cfg['port']} isn't a league port any more; moved to port {port}.")
+            inst.cfg["port"] = port
+        if moves:
+            self.save()
+
+    def check_container(self):
+        if self.container:
+            self.container.last()                    # removes a finished request, signed in or not
+            self.after(5000, self.check_container)
 
     def _step(self):
         now = time.monotonic()
@@ -230,6 +408,7 @@ class WebManager(Manager):
             "versions": {k: {"label": v["label"], "about": v["about"], "size": v["size"],
                              "installed": self.gamecast_ok(self.shared_dir(k))} for k, v in VERSIONS.items()},
             "task": self.task and {"title": self.task.title, "state": self.task.state, "lines": self.task.lines},
+            "container": self.container and self.container.last(),
         }
         inst = self.instances.get(server)
         if inst:
@@ -306,8 +485,9 @@ class WebManager(Manager):
                     if n.lower() not in names)
         port = self.find_free_port(3000, "0.0.0.0")
         if not port:
-            raise Problem("Every port leagues may use is taken. Allow more ports (GAMEHOST_PORTS and the "
-                          "published ports in compose.yaml), or remove a server.")
+            raise Problem("Every port leagues may use is taken. " + (
+                "Allow more in Settings, under Docker container, or remove a server." if self.container
+                else "Allow more ports (GAMEHOST_PORTS), or remove a server."))
         return {"config": dict(SERVER_DEFAULTS, name=name, port=port, autostart=True,
                                data_dir="")}
 
@@ -361,7 +541,8 @@ class WebManager(Manager):
         port = number("port", "The port", 1, 65535)
         if self.ports and port not in self.ports:
             raise Problem(f"Port {port} isn't one of the ports this Gamehost publishes "
-                          f"({os.environ.get('GAMEHOST_PORTS', '')}).")
+                          f"({os.environ.get('GAMEHOST_PORTS', '')})."
+                          + (" You can change them in Settings, under Docker container." if self.container else ""))
         if port == self.panel_port:
             raise Problem(f"Port {port} is used by this panel. Pick another port.")
         # behind published ports, a server that only listens on 127.0.0.1 can't be reached at all
@@ -423,7 +604,8 @@ class WebManager(Manager):
     def do_get_settings(self, data):
         st = self.cfg["settings"]
         return {"source": self.source(), "stop_timeout": st["stop_timeout"],
-                "sources": {k: v["label"] for k, v in SOURCES.items()}}
+                "sources": {k: v["label"] for k, v in SOURCES.items()},
+                "container": self.container and self.container.env}
 
     def do_save_settings(self, data):
         try:
@@ -432,10 +614,59 @@ class WebManager(Manager):
             timeout = 0
         if not 2 <= timeout <= 300:
             raise Problem("Stop timeout must be from 2 to 300 seconds.")
+        grace = self.container and self.container.form()["stop_grace"]
+        if grace and timeout != self.cfg["settings"]["stop_timeout"] and timeout > grace - 5:
+            raise Problem(f"Docker gives Gamehost {grace} seconds to shut down, so the stop timeout can be at most "
+                          f"{grace - 5}. Raise “Time to shut down” under Docker container first.")
         if data.get("source") not in SOURCES:
             raise Problem("Pick where to download Gamecast from.")
         self.cfg["settings"].update(stop_timeout=timeout, source=data["source"])
         self.save()
+
+    def do_get_container(self, data):
+        if not self.container:
+            raise Problem("Gamehost isn't running from compose.yaml.")
+        return {"config": self.container.form(), "zones": sorted(zoneinfo.available_timezones())}
+
+    def do_save_container(self, data):
+        box = self.container
+        if not box:
+            raise Problem("Gamehost isn't running from compose.yaml.")
+        config = data.get("config")
+        if not isinstance(config, dict):
+            raise Problem("The form has a value Gamehost can't use.")
+        new = box.check(config, self.cfg["settings"]["stop_timeout"])
+        if all(box.env.get(k) == v for k, v in new.items()):
+            return {"unchanged": True}
+        servers = self.cfg["servers"]
+        moves = move_ports(servers, parse_ports(new["LEAGUE_PORTS"]), self.panel_port)
+        if moves is None:
+            raise Problem(f"You have {len(servers)} servers. Allow at least that many league ports.")
+        last = box.last()
+        if last and last["state"] == "applying":
+            raise Problem("Gamehost is already applying container settings. Give it a minute.")
+        if not box.helper_ready():
+            lines = "\n".join(f"{k}='{v}'" for k, v in new.items() if k != "GAMEHOST_PASSWORD")
+            raise Problem("The helper container isn't running, so Gamehost can't restart itself. Start it with "
+                          "“docker compose up -d”, or put this in the .env file next to compose.yaml and run "
+                          f"that command:\n\n{lines}")
+        if self.task and self.task.state == "running":
+            raise Problem("Wait for the Gamecast download to finish first.")
+        if not data.get("confirmed"):
+            text = "Gamehost saves and stops every league, then restarts with these settings. You'll need to " \
+                   "sign in again."
+            if moves:
+                text += "\n\nThese servers move to a new port:\n" + "\n".join(
+                    f"{s['name']}: {s['port']} → {moves[s['id']]}" for s in servers if s["id"] in moves)
+            idle = [i.cfg["name"] for i in self.instances.values() if i.alive and not i.cfg.get("autostart")]
+            if idle:
+                text += "\n\nThese don't start with Gamehost, so start them again afterwards: " + ", ".join(idle)
+            if new["PANEL_BIND"] not in ("", "0.0.0.0:", box.env["PANEL_BIND"]):
+                text += f"\n\nThe panel will only answer at {new['PANEL_BIND'][:-1]}. Make sure you can reach " \
+                        "that, or you'll have to change PANEL_BIND in .env to get back in."
+            raise NeedsConfirm(text)
+        print("Container settings changed in the panel; restarting.", flush=True)
+        return {"id": box.send(new), "panel_port": new["PANEL_PORT"], "old_port": box.env["PANEL_PORT"]}
 
 
 # ---------------------------------------------------------------- signing in
