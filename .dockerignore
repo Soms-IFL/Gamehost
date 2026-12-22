@@ -1,0 +1,8 @@
+# Only what the Dockerfile copies: never your leagues, settings or passwords
+*
+!gamehost_core.py
+!gamehost_web.py
+!gamehost_shim.js
+!LICENSE
+!assets
+!web

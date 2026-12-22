@@ -1,0 +1,20 @@
+# docker compose up -d --build     then open http://<this computer>:8080
+services:
+  gamehost:
+    build: .
+    image: ifl-gamehost
+    restart: unless-stopped
+    ports:
+      - "${PANEL_PORT:-8080}:8080"        # the Gamehost panel
+      - "3000-3009:3000-3009"             # the leagues; keep it the same as GAMEHOST_PORTS
+    environment:
+      GAMEHOST_PORTS: "3000-3009"
+      # Set these in a file called .env next to this one
+      GAMEHOST_PASSWORD: "${GAMEHOST_PASSWORD:-}"   # empty: one is made up and shown in the log
+      TZ: "${TZ:-UTC}"                    # game times are in this time zone, e.g. America/New_York
+    volumes:
+      - gamehost-data:/data
+    stop_grace_period: 45s                # time for every league to save
+
+volumes:
+  gamehost-data:

@@ -1,6 +1,6 @@
 # IFL Gamehost
 
-A desktop app for hosting one or more [IFL Gamecast](https://github.com/Soms-IFL/Gamecast) servers from one window.
+A desktop app for hosting one or more [IFL Gamecast](https://github.com/Soms-IFL/Gamecast) servers from one window. It can also [run in Docker](#running-in-docker), where you manage the servers from a web page.
 
 ## Get it
 
@@ -33,11 +33,74 @@ The script checks for Python 3, Tkinter and Node.js. If Python or Tkinter is mis
 | `--install-shortcut` | Adds IFL Gamehost to your applications menu |
 | `--check` | Checks the requirements only |
 
-Gamehost is a window app, so it needs a desktop session (or `ssh -X`). On a headless VPS, use Gamecast's own `setup.sh`. With Tk 8.6, which most distributions still ship, the crest and rounded corners are left out; Tk 9 shows them. The Windows-only buttons (firewall rule, start at sign-in) are hidden on Linux.
+Gamehost is a window app, so it needs a desktop session (or `ssh -X`). On a headless VPS, use the [web panel in Docker](#running-in-docker). With Tk 8.6, which most distributions still ship, the crest and rounded corners are left out; Tk 9 shows them. The Windows-only buttons (firewall rule, start at sign-in) are hidden on Linux.
 
 ### First launch
 
 On first launch Gamehost looks for Gamecast servers already on this computer and offers to import them (see below). If it still needs a copy of Gamecast 2.0, it offers to download one into `Gamecast\` next to this file, from GitHub or [EZject](https://ezject.colebolebole.site/IFL/Gamecast), whichever you pick. It uses git when it is installed and a zip otherwise. To use a copy you already have, choose Not now and set its folder in **Settings**.
+
+## Running in Docker
+
+The Docker image has no window. It serves a web panel where you add, start, stop and edit servers and read their consoles. Python and Node.js are in the image, so Docker is all you need.
+
+[Download Gamehost](#get-it), then run the setup script in its folder:
+
+- **Windows:** double-click **`Docker Setup.bat`**
+- **Linux or macOS:** `bash docker-setup.sh`
+
+It offers to install Docker if it's missing (on macOS it links to the download), asks for a panel password, time zone and port, starts Gamehost, and shows the address to open. Sign in there and choose **Add server**. Your answers are saved in `.env`; run the script again to change them.
+
+### Setting it up by hand
+
+```
+docker compose up -d --build
+docker compose logs gamehost
+```
+
+The log shows the panel's password. Open `http://<the computer's address>:8080`, sign in and choose **Add server**. Gamehost downloads Gamecast the first time a server needs it. Leagues are on ports 3000 to 3009, for example `http://<the computer's address>:3000`.
+
+To change the defaults, put any of these in a file called `.env` next to `compose.yaml`, then run `docker compose up -d` again:
+
+| Setting | What it does |
+| --- | --- |
+| `GAMEHOST_PASSWORD=…` | Your own panel password |
+| `TZ=America/New_York` | The time zone for game times (UTC if unset) |
+| `PANEL_PORT=9000` | The panel's port, if 8080 is taken |
+
+- **More than ten leagues:** change `3000-3009` in both places in `compose.yaml`. The two port numbers of a league must stay the same, because the panel's **Open league** links use them.
+- **After a reboot:** Docker starts Gamehost again, and Gamehost starts the servers with "Start this server when Gamehost starts" ticked (on for new servers).
+- **Your data** (leagues, settings, logs and Gamecast) is in the `gamehost-data` volume, at `/data` in the container. Rebuilding or `docker compose down` keeps it; `docker compose down -v` deletes it. To back it up, stop the servers and run `docker compose cp gamehost:/data ./gamehost-backup`.
+- **Bringing in an existing league:** stop it where it runs now, then copy its data folder in and make it writable:
+
+  ```
+  docker compose cp ./my-league/data gamehost:/data/servers/my-league
+  docker compose exec -u root gamehost chown -R node:node /data/servers/my-league
+  ```
+
+  Then add a server with the league's Gamecast version, and under **More settings** set **Data folder** to `/data/servers/my-league`.
+- **Updating Gamehost:** `git pull`, then `docker compose up -d --build`. Each league is saved before the container stops. Update Gamecast from the panel's **Settings**.
+- **Stopping:** Docker allows 45 seconds (`stop_grace_period`). Raise it if you raise the panel's stop timeout above 40.
+
+### On the internet
+
+The panel can control every league, and plain `http://` sends its password unencrypted. Before opening it to the internet, put it behind a reverse proxy with HTTPS. For example, with [Caddy](https://caddyserver.com/) on the same computer:
+
+```
+gamehost.example.com {
+    reverse_proxy localhost:8080
+}
+league.example.com {
+    reverse_proxy localhost:3000
+}
+```
+
+Then change the panel's line in `compose.yaml` to `"127.0.0.1:${PANEL_PORT:-8080}:8080"`, so it can only be reached through the proxy. Ports that Docker publishes can bypass firewalls such as ufw, so don't rely on one to hide the panel. The panel's **Open league** links use the league's port, not its domain.
+
+Behind a proxy (and with Docker Desktop), Gamecast can see all visitors as one address, so they share the **API rate limit**. Raise it if visitors get rate-limit errors.
+
+### Without Docker
+
+`python3 gamehost_web.py` runs the same panel on any computer with Python 3 and Node.js, at `http://127.0.0.1:8080`. The settings at the top of that file are environment variables. Don't run it and the desktop app from the same folder at the same time.
 
 ## Running in the background (Windows)
 
@@ -113,7 +176,11 @@ The window is styled after the Gamecast site: its navy dark theme, Inter and Bar
 
 | Path | What it is |
 | --- | --- |
-| `gamehost.pyw` | The app |
+| `gamehost.pyw` | The desktop app |
+| `gamehost_core.py` | Runs the servers and downloads Gamecast; shared by the desktop app and the web panel |
+| `gamehost_web.py` / `web\` | The web panel |
+| `Dockerfile` / `compose.yaml` | The Docker image and how to run it |
+| `Docker Setup.bat` / `docker-setup.ps1` / `docker-setup.sh` | Set up the Docker version for you, on Windows / Linux and macOS |
 | `assets\` | The IFL crest (SVG, and an .ico for the tray) and the Inter / Barlow Condensed fonts (SIL Open Font License), loaded privately so nothing needs installing |
 | `IFL Gamehost.bat` / `gamehost.sh` | Launchers for Windows / Linux |
 | `gamehost_shim.js` | Small Node preload that lets Gamehost stop a server cleanly on Windows |

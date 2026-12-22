@@ -7,8 +7,8 @@
 #   ./gamehost.sh --install-shortcut add IFL Gamehost to your applications menu
 #   ./gamehost.sh --check            check requirements only
 #
-# Gamehost is a desktop app, so it needs a graphical session. On a headless
-# VPS, use Gamecast's own setup.sh instead.
+# Gamehost is a desktop app, so it needs a graphical session. On a headless VPS,
+# run its web panel in Docker instead (see README.md).
 
 set -u
 cd "$(dirname "$(readlink -f "$0")")" || exit 1
@@ -149,7 +149,7 @@ fi
 # --- Desktop session
 if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
   fail "No desktop session found (DISPLAY is not set)."
-  say "  Gamehost is a window app. Run it on a desktop, over 'ssh -X', or use Gamecast's setup.sh on a headless server."
+  say "  Gamehost is a window app. Run it on a desktop or over 'ssh -X', or use the web panel on a headless server (see Running in Docker in README.md)."
   exit 1
 fi
 

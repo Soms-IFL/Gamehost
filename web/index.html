@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IFL Gamehost</title>
+<link rel="icon" href="IFL.svg">
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<header>
+  <img src="IFL.svg" alt="" width="34" height="37">
+  <h1>Gamehost</h1>
+  <span id="info"></span>
+  <nav id="nav" hidden>
+    <button id="settings-open">Settings</button>
+    <button id="logout">Sign out</button>
+  </nav>
+  <button id="theme" aria-label="Switch between dark and light">◐</button>
+</header>
+
+<main id="login" hidden>
+  <form class="card" id="login-form">
+    <h2>Sign in</h2>
+    <label for="login-pw">Panel password</label>
+    <input id="login-pw" type="password" autocomplete="current-password" required>
+    <p class="error" id="login-error" role="alert"></p>
+    <button class="primary">Sign in</button>
+    <p class="hint">Didn't choose one? It's in the container's log: <code>docker compose logs gamehost</code></p>
+  </form>
+</main>
+
+<main id="panel" hidden>
+  <p id="offline" class="banner" role="alert" hidden>Can't reach Gamehost. Trying again…</p>
+  <section class="card" id="task" hidden>
+    <div class="bar"><h2 id="task-title"></h2><button id="task-close">Close</button></div>
+    <pre id="task-log" tabindex="0" aria-label="Download progress"></pre>
+  </section>
+  <section class="card">
+    <div class="bar">
+      <h2>Servers</h2>
+      <button id="start-all">Start all</button>
+      <button id="stop-all">Stop all</button>
+      <button id="add" class="primary">Add server</button>
+    </div>
+    <p id="empty" class="hint" hidden>No servers yet. Add one, and Gamehost downloads Gamecast for it.</p>
+    <ul id="servers"></ul>
+  </section>
+  <section class="card" id="console" hidden>
+    <div class="bar">
+      <h2 id="console-title"></h2>
+      <button id="show-password">Admin password</button>
+      <button id="clear-log">Clear</button>
+    </div>
+    <pre id="log" tabindex="0" aria-label="Server console"></pre>
+  </section>
+</main>
+
+<dialog id="server-dialog">
+  <form id="server-form">
+    <h2 id="server-title"></h2>
+    <label>Name <input name="name" required maxlength="80"></label>
+    <label>Gamecast <select name="version"></select></label>
+    <label id="custom-row">Gamecast folder <input name="gamecast_dir"></label>
+    <label>Port <input name="port" type="number" min="1" max="65535" required></label>
+    <label>Admin password <input name="password" autocomplete="off" spellcheck="false">
+      <small>For the league's own admin page. Leave empty to keep the one in the data folder (Gamecast makes one if there is none).</small></label>
+    <label class="check"><input name="autostart" type="checkbox"> Start this server when Gamehost starts</label>
+    <label class="check"><input name="auto_restart" type="checkbox"> Restart automatically if it crashes</label>
+    <details>
+      <summary>More settings</summary>
+      <label>Data folder <input name="data_dir" spellcheck="false">
+        <small>Holds the league. Leave empty for a new one, or enter the folder of an existing league.</small></label>
+      <label>API rate limit <input name="api_rate" type="number" min="0" max="100000" required>
+        <small>Requests a minute per address (0 = no limit)</small></label>
+      <label>Video storage (MB) <input name="video_max_mb" type="number" min="0" max="1000000" required></label>
+      <label>Extra arguments <input name="extra_args" spellcheck="false"></label>
+    </details>
+    <p class="error" role="alert"></p>
+    <div class="bar end">
+      <button type="button" class="danger" id="remove">Remove server</button>
+      <button type="button" data-close>Cancel</button>
+      <button class="primary">Save server</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="settings-dialog">
+  <form id="settings-form">
+    <h2>Settings</h2>
+    <label>Download Gamecast from <select name="source"></select></label>
+    <label>Stop timeout (seconds) <input name="stop_timeout" type="number" min="2" max="300" required>
+      <small>How long a server gets to save its league before it is force-closed</small></label>
+    <h3>Gamecast versions</h3>
+    <div id="versions"></div>
+    <p class="error" role="alert"></p>
+    <div class="bar end">
+      <button type="button" data-close>Cancel</button>
+      <button class="primary">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="message-dialog">
+  <p id="message"></p>
+  <div class="bar end">
+    <button id="message-no">Cancel</button>
+    <button id="message-yes" class="primary">OK</button>
+  </div>
+</dialog>
+</body>
+</html>
