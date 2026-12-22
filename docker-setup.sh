@@ -16,6 +16,22 @@ set_env() {
   (umask 077; { [ -z "$rest" ] || printf '%s\n' "$rest"; printf "%s='%s'\n" "$1" "$2"; } > .env.new) &&
     mv .env.new .env || die "Could not write .env."
 }
+as_root() { if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi; }
+# Install the first of these packages that this system has
+install_pkg() {
+  local p
+  if command -v apt-get >/dev/null; then as_root apt-get update -qq; fi
+  for p in "$@"; do
+    if command -v apt-get >/dev/null; then as_root apt-get install -y "$p" && return
+    elif command -v dnf >/dev/null; then as_root dnf install -y "$p" && return
+    elif command -v yum >/dev/null; then as_root yum install -y "$p" && return
+    elif command -v pacman >/dev/null; then as_root pacman -S --needed --noconfirm "$p" && return
+    elif command -v zypper >/dev/null; then as_root zypper --non-interactive install "$p" && return
+    elif command -v apk >/dev/null; then as_root apk add "$p" && return
+    fi
+  done
+  return 1
+}
 port_used() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 
 say "IFL Gamehost - Docker setup"
@@ -26,7 +42,7 @@ if ! command -v docker >/dev/null; then
   [ "$(uname)" = Linux ] || die "Install Docker Desktop from https://www.docker.com/products/docker-desktop/ and run this again."
   say "Docker is not installed. It can be installed with Docker's own script from https://get.docker.com (needs sudo)."
   case "$(ask 'Install it now? [y/N] ')" in [Yy]*) ;; *) die "Install Docker, then run this again." ;; esac
-  command -v curl >/dev/null || die "curl is needed for that. Install curl, then run this again."
+  command -v curl >/dev/null || install_pkg curl || die "curl is needed for that. Install curl, then run this again."
   tmp="$(mktemp)"
   curl -fsSL https://get.docker.com -o "$tmp" && sh "$tmp" || die "Docker could not be installed. See https://docs.docker.com/engine/install/"
   rm -f "$tmp"
@@ -37,11 +53,28 @@ if ! docker info >/dev/null 2>&1; then
     say "Your user can't use Docker directly, so this uses sudo."
     DOCKER=(sudo docker)
   fi
+  if ! "${DOCKER[@]}" info >/dev/null 2>&1 && command -v systemctl >/dev/null; then
+    say "Docker isn't running. Starting it..."
+    as_root systemctl enable --now docker
+  fi
   if ! "${DOCKER[@]}" info >/dev/null 2>&1; then
     die "Docker isn't running. Start it (Docker Desktop, or: sudo systemctl start docker), then run this again."
   fi
 fi
-"${DOCKER[@]}" compose version >/dev/null 2>&1 || die "Docker Compose is missing. Install the docker-compose-plugin package, then run this again."
+# Some distributions package Docker without these two
+has_plugin() { "${DOCKER[@]}" "$1" version >/dev/null 2>&1; }
+missing=''
+has_plugin compose || missing="Compose"
+has_plugin buildx || missing="${missing:+$missing and }Buildx"
+if [ -n "$missing" ]; then
+  [ "$(uname)" = Linux ] || die "Gamehost also needs Docker $missing. Update Docker Desktop, then run this again."
+  say "Gamehost also needs Docker $missing, not installed here."
+  case "$(ask 'Install it now? [y/N] ')" in [Yy]*) ;; *) die "Install Docker $missing, then run this again." ;; esac
+  has_plugin compose || install_pkg docker-compose-plugin docker-compose-v2 docker-cli-compose docker-compose
+  has_plugin buildx || install_pkg docker-buildx-plugin docker-buildx docker-cli-buildx
+  has_plugin compose && has_plugin buildx ||
+    die "Docker $missing could not be installed. See https://docs.docker.com/engine/install/ and run this again."
+fi
 
 # --- Settings
 running="$("${DOCKER[@]}" compose ps -q gamehost 2>/dev/null)"
@@ -102,7 +135,25 @@ set_env PANEL_PORT "$port"
 # --- Build and start
 say ""
 say "Building and starting Gamehost. The first time takes a few minutes..."
-"${DOCKER[@]}" compose up -d --build || die "Docker could not start Gamehost. The messages above say why."
+# Docker itself downloads the images, and its built-in builder (named after the context) builds. A
+# separate builder container, if one is selected, has its own DNS, which doesn't work on every computer.
+for image in "$(sed -n 's/^FROM //p' Dockerfile | head -n 1)" "$(sed -n 's/^ *image: *\(docker:.*\)$/\1/p' compose.yaml | head -n 1)"; do
+  [ -n "$image" ] || continue
+  for try in 1 2 3; do
+    "${DOCKER[@]}" pull "$image" && break
+    if [ "$try" = 3 ]; then
+      "${DOCKER[@]}" image inspect "$image" >/dev/null 2>&1 || die "Docker could not download $image. Check this computer's internet connection and DNS, then run this again."
+    else say "Trying again..."; sleep 3; fi
+  done
+done
+builder="$("${DOCKER[@]}" context show 2>/dev/null)"; builder="${builder:-default}"
+with_builder() { if [ "${DOCKER[0]}" = sudo ]; then sudo env BUILDX_BUILDER="$builder" "$@"; else BUILDX_BUILDER="$builder" "$@"; fi; }
+if ! with_builder docker compose build gamehost; then
+  say ""
+  say "That didn't work. Trying again with this computer's own network..."
+  with_builder docker build --network host -t ifl-gamehost . || die "Docker could not build Gamehost. The messages above say why."
+fi
+"${DOCKER[@]}" compose up -d --no-build || die "Docker could not start Gamehost. The messages above say why."
 for _ in $(seq 60); do
   ready="$("${DOCKER[@]}" compose exec -T gamehost python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3); print('ready')" 2>/dev/null)"
   [ "$ready" = ready ] && break

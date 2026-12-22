@@ -48,7 +48,7 @@ The Docker image has no window. It serves a web panel where you add, start, stop
 - **Windows:** double-click **`Docker Setup.bat`**
 - **Linux or macOS:** `bash docker-setup.sh`
 
-It offers to install Docker if it's missing (on macOS it links to the download), asks for a panel password, time zone and port, starts Gamehost, and shows the address to open. If a program already uses one of the league ports, 3000 to 3009, the script switches the leagues to 4000 to 4009, or the next free set. Sign in there and choose **Add server**. Your answers are saved in `.env`; run the script again to change them, or change them in the panel.
+It offers to install Docker if it's missing (on macOS it links to the download), and on Linux Docker's Compose and Buildx plugins too. It asks for a panel password, time zone and port, starts Gamehost, and shows the address to open. If a program already uses one of the league ports, 3000 to 3009, the script switches the leagues to 4000 to 4009, or the next free set. Sign in there and choose **Add server**. Your answers are saved in `.env`; run the script again to change them, or change them in the panel.
 
 ### Ports and other container settings
 
@@ -96,7 +96,7 @@ The panel keeps its container settings in a file called `.env` next to `compose.
   ```
 
   Then add a server with the league's Gamecast version, and under **More settings** set **Data folder** to `/data/servers/my-league`.
-- **Updating Gamehost:** `git pull`, then `docker compose up -d --build`. Each league is saved before the container stops. Update Gamecast from the panel's **Settings**.
+- **Updating Gamehost:** `git pull`, then run the setup script again and press Enter at each question to keep your settings. (`docker compose up -d --build` also works, if your Docker can build without help.) Each league is saved before the container stops. Update Gamecast from the panel's **Settings**.
 - **Stopping:** Docker allows 45 seconds. Raise **Time to shut down** in the container settings if you need a stop timeout above 40.
 
 ### On the internet

@@ -53,7 +53,7 @@ if (-not (Test-Docker 'info')) {
     }
     if (-not (Test-Docker 'info')) { Stop-Setup "Docker isn't running. Open Docker Desktop, wait until it says it's running, then run this again." }
 }
-if (-not (Test-Docker 'compose version')) { Stop-Setup 'Docker Compose is missing. Update Docker Desktop, then run this again.' }
+if (-not ((Test-Docker 'compose version') -and (Test-Docker 'buildx version'))) { Stop-Setup 'Docker Compose or Buildx is missing. Update Docker Desktop, then run this again.' }
 
 # --- Settings
 $running = & $env:ComSpec /c 'docker compose ps -q gamehost 2>nul'
@@ -117,7 +117,29 @@ Set-Setting 'PANEL_PORT' $port
 
 # --- Build and start
 Write-Host "`nBuilding and starting Gamehost. The first time takes a few minutes..."
-docker compose up -d --build
+# Docker itself downloads the images, and its built-in builder (named after the context) builds. A
+# separate builder container, if one is selected, has its own DNS, which doesn't work on every computer.
+$images = @(Get-Content Dockerfile | Where-Object { $_ -match '^FROM (\S+)' } | ForEach-Object { $_ -replace '^FROM (\S+).*', '$1' } | Select-Object -First 1)
+$images += @(Get-Content compose.yaml | Where-Object { $_ -match '^\s*image:\s*docker:' } | ForEach-Object { ($_ -replace '^\s*image:\s*', '').Trim() } | Select-Object -First 1)
+foreach ($image in $images) {
+    foreach ($try in 1..3) {
+        docker pull $image
+        if ($LASTEXITCODE -eq 0) { break }
+        if ($try -lt 3) { Write-Host 'Trying again...'; Start-Sleep -Seconds 3 }
+        elseif (-not (Test-Docker "image inspect $image")) {
+            Stop-Setup "Docker could not download $image. Check this computer's internet connection and DNS, then run this again."
+        }
+    }
+}
+$env:BUILDX_BUILDER = & $env:ComSpec /c 'docker context show 2>nul'
+if (-not $env:BUILDX_BUILDER) { $env:BUILDX_BUILDER = 'default' }
+docker compose build gamehost
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "`nThat didn't work. Trying again with this computer's own network..."
+    docker build --network host -t ifl-gamehost .
+    if ($LASTEXITCODE -ne 0) { Stop-Setup 'Docker could not build Gamehost. The messages above say why.' }
+}
+docker compose up -d --no-build
 if ($LASTEXITCODE -ne 0) { Stop-Setup 'Docker could not start Gamehost. The messages above say why.' }
 $ready = $false
 foreach ($try in 1..60) {
