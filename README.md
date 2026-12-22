@@ -99,6 +99,13 @@ The panel keeps its container settings in a file called `.env` next to `compose.
 - **Updating Gamehost:** `git pull`, then run the setup script again and press Enter at each question to keep your settings. (`docker compose up -d --build` also works, if your Docker can build without help.) Each league is saved before the container stops. Update Gamecast from the panel's **Settings**.
 - **Stopping:** Docker allows 45 seconds. Raise **Time to shut down** in the container settings if you need a stop timeout above 40.
 
+### Uninstalling the Docker version
+
+- **Windows:** double-click **`Docker Uninstall.bat`**
+- **Linux or macOS:** `bash docker-uninstall.sh`
+
+It stops Gamehost and removes its containers, leagues, images and files. It first offers to save a copy of your leagues next to the Gamehost folder, and deletes nothing until you type `delete`. Images that something else uses stay, and so does Docker. The Gamehost folder also stays if the desktop app has leagues in it, or if you have changed the code; files of your own are never deleted.
+
 ### On the internet
 
 The panel can control every league, and plain `http://` sends its password unencrypted. Before opening it to the internet, put it behind a reverse proxy with HTTPS. For example, with [Caddy](https://caddyserver.com/) on the same computer:
@@ -200,6 +207,7 @@ The window is styled after the Gamecast site: its navy dark theme, Inter and Bar
 | `Dockerfile` / `compose.yaml` | The Docker image and how to run it |
 | `docker-helper.sh` | Applies the container settings chosen in the web panel |
 | `Docker Setup.bat` / `docker-setup.ps1` / `docker-setup.sh` | Set up the Docker version for you, on Windows / Linux and macOS |
+| `Docker Uninstall.bat` / `docker-uninstall.ps1` / `docker-uninstall.sh` | Remove the Docker version, on Windows / Linux and macOS |
 | `assets\` | The IFL crest (SVG, and an .ico for the tray) and the Inter / Barlow Condensed fonts (SIL Open Font License), loaded privately so nothing needs installing |
 | `IFL Gamehost.bat` / `gamehost.sh` | Launchers for Windows / Linux |
 | `gamehost_shim.js` | Small Node preload that lets Gamehost stop a server cleanly on Windows |
