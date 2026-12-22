@@ -68,6 +68,26 @@ set_env TZ "${a:-$tz}"
 leagues="$(get_env LEAGUE_PORTS)"; leagues="${leagues:-3000-3009}"      # chosen in the panel
 league_from="${leagues%-*}"; league_to="${leagues#*-}"
 port="$(get_env PANEL_PORT)"; port="${port:-8080}"
+busy_port() {     # the first port in use from $1 to $2, if any
+  local p
+  for ((p = $1; p <= $2; p++)); do port_used "$p" && { printf '%s' "$p"; return; }; done
+}
+if [ -z "$running" ]; then
+  busy="$(busy_port "$league_from" "$league_to")"
+  if [ -n "$busy" ]; then       # move the leagues to the next free thousand: 4000-4009, 5000-5009...
+    size=$((league_to - league_from)); found=''
+    for from in 4000 5000 6000 7000 9000 10000 11000 12000; do
+      to=$((from + size))
+      { [ "$from" -le 8080 ] && [ "$to" -ge 8080 ]; } && continue       # the panel's, inside the container
+      { [ "$from" -le "$port" ] && [ "$to" -ge "$port" ]; } && continue
+      [ -z "$(busy_port "$from" "$to")" ] && { found=1; break; }
+    done
+    [ -n "$found" ] || die "Port $busy is in use, and no other free ports were found for the leagues. Set LEAGUE_PORTS in .env, then run this again."
+    say "Port $busy is in use, so the leagues will use $from-$to instead of $leagues."
+    league_from=$from; league_to=$to; leagues="$from-$to"
+    set_env LEAGUE_PORTS "$leagues"
+  fi
+fi
 if [ -z "$running" ]; then
   while port_used "$port"; do port=$((port + 1)); done
 fi
@@ -78,12 +98,6 @@ while :; do
 done
 port="$a"
 set_env PANEL_PORT "$port"
-
-if [ -z "$running" ]; then
-  for ((p = league_from; p <= league_to; p++)); do
-    port_used "$p" && die "Port $p is in use, and the leagues need $leagues. Stop the program using it (perhaps a league you already host), then run this again."
-  done
-fi
 
 # --- Build and start
 say ""
@@ -106,5 +120,6 @@ say "  On this computer:  http://localhost:$port"
 [ -z "$ip" ] || say "  On your network:   http://$ip:$port"
 if [ -n "$(get_env GAMEHOST_PASSWORD)" ]; then say "  Password:          the one you chose"
 else say "  Password:          $("${DOCKER[@]}" compose exec -T gamehost cat /data/web-password.txt)"; fi
+say "  Leagues:           ports $leagues"
 say ""
 say "Sign in and choose Add server. Before opening the panel to the internet, read \"On the internet\" in README.md."

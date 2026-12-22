@@ -85,6 +85,26 @@ if ($leagues -notmatch '^\d+-\d+$') { $leagues = '3000-3009' }
 [int]$leagueFrom, [int]$leagueTo = $leagues -split '-'
 $port = Get-Setting 'PANEL_PORT'
 if (-not $port) { $port = '8080' }
+function Get-BusyPort($from, $to) {     # the first port in use, if any
+    $used = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners().Port
+    return $from..$to | Where-Object { $used -contains $_ } | Select-Object -First 1
+}
+if (-not $running) {
+    $busy = Get-BusyPort $leagueFrom $leagueTo
+    if ($busy) {       # move the leagues to the next free thousand: 4000-4009, 5000-5009...
+        $size = $leagueTo - $leagueFrom
+        $from = 4000, 5000, 6000, 7000, 9000, 10000, 11000, 12000 | Where-Object {
+            $range = $_..($_ + $size)
+            # 8080 is the panel's, inside the container
+            $range -notcontains 8080 -and $range -notcontains [int]$port -and -not (Get-BusyPort $_ ($_ + $size))
+        } | Select-Object -First 1
+        if (-not $from) { Stop-Setup "Port $busy is in use, and no other free ports were found for the leagues. Set LEAGUE_PORTS in .env, then run this again." }
+        $old = $leagues
+        $leagueFrom = $from; $leagueTo = $from + $size; $leagues = "$leagueFrom-$leagueTo"
+        Write-Host "Port $busy is in use, so the leagues will use $leagues instead of $old."
+        Set-Setting 'LEAGUE_PORTS' $leagues
+    }
+}
 if (-not $running) { while (Test-PortUsed ([int]$port)) { $port = [string]([int]$port + 1) } }
 while ($true) {
     $answer = Read-Host "Port for the panel [$port]"
@@ -94,14 +114,6 @@ while ($true) {
 }
 $port = $answer
 Set-Setting 'PANEL_PORT' $port
-
-if (-not $running) {
-    foreach ($p in $leagueFrom..$leagueTo) {
-        if (Test-PortUsed $p) {
-            Stop-Setup "Port $p is in use, and the leagues need $leagues. Stop the program using it (perhaps a league in the Gamehost app), then run this again."
-        }
-    }
-}
 
 # --- Build and start
 Write-Host "`nBuilding and starting Gamehost. The first time takes a few minutes..."
@@ -125,6 +137,7 @@ Write-Host "  On this computer:  http://localhost:$port"
 if ($ip) { Write-Host "  On your network:   http://${ip}:$port" }
 if (Get-Setting 'GAMEHOST_PASSWORD') { Write-Host '  Password:          the one you chose' }
 else { Write-Host "  Password:          $(docker compose exec -T gamehost cat /data/web-password.txt)" }
+Write-Host "  Leagues:           ports $leagues"
 Write-Host "`nSign in and choose Add server. Before opening the panel to the internet, read `"On the internet`" in README.md."
 Start-Process "http://localhost:$port"
 exit 0
