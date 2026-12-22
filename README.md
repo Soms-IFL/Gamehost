@@ -48,7 +48,7 @@ The Docker image has no window. It serves a web panel where you add, start, stop
 - **Windows:** double-click **`Docker Setup.bat`**
 - **Linux or macOS:** `bash docker-setup.sh`
 
-It offers to install Docker if it's missing (on macOS it links to the download), and on Linux Docker's Compose and Buildx plugins too. It asks for a panel password, time zone and port, starts Gamehost, and shows the address to open. If a program already uses one of the league ports, 3000 to 3009, the script switches the leagues to 4000 to 4009, or the next free set. Sign in there and choose **Add server**. Your answers are saved in `.env`; run the script again to change them, or change them in the panel.
+It offers to install Docker if it's missing (on macOS it links to the download), and on Linux Docker's Compose and Buildx plugins too. On Arch-based systems such as CachyOS it uses pacman, which also updates the rest of the system. It asks for a panel password, time zone and port, starts Gamehost, and shows the address to open. If a program already uses one of the league ports, 3000 to 3009, the script switches the leagues to 4000 to 4009, or the next free set. Sign in there and choose **Add server**. Your answers are saved in `.env`; run the script again to change them, or change them in the panel.
 
 ### Ports and other container settings
 

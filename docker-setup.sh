@@ -25,13 +25,18 @@ install_pkg() {
     if command -v apt-get >/dev/null; then as_root apt-get install -y "$p" && return
     elif command -v dnf >/dev/null; then as_root dnf install -y "$p" && return
     elif command -v yum >/dev/null; then as_root yum install -y "$p" && return
-    elif command -v pacman >/dev/null; then as_root pacman -S --needed --noconfirm "$p" && return
+    elif is_arch; then arch_install "$p" && return
     elif command -v zypper >/dev/null; then as_root zypper --non-interactive install "$p" && return
     elif command -v apk >/dev/null; then as_root apk add "$p" && return
     fi
   done
   return 1
 }
+# Arch, CachyOS, Manjaro and the like. (On Debian, "pacman" is a game.)
+is_arch() { command -v pacman >/dev/null && ! command -v apt-get >/dev/null && ! command -v dnf >/dev/null; }
+# These need a full upgrade: old package lists point to files the mirrors have deleted, and
+# upgrading only some packages can break the system. pacman lists the changes and asks first.
+arch_install() { as_root pacman -Syu --needed "$@"; }
 port_used() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 
 say "IFL Gamehost - Docker setup"
@@ -40,12 +45,19 @@ say "IFL Gamehost - Docker setup"
 # --- Docker
 if ! command -v docker >/dev/null; then
   [ "$(uname)" = Linux ] || die "Install Docker Desktop from https://www.docker.com/products/docker-desktop/ and run this again."
-  say "Docker is not installed. It can be installed with Docker's own script from https://get.docker.com (needs sudo)."
-  case "$(ask 'Install it now? [y/N] ')" in [Yy]*) ;; *) die "Install Docker, then run this again." ;; esac
-  command -v curl >/dev/null || install_pkg curl || die "curl is needed for that. Install curl, then run this again."
-  tmp="$(mktemp)"
-  curl -fsSL https://get.docker.com -o "$tmp" && sh "$tmp" || die "Docker could not be installed. See https://docs.docker.com/engine/install/"
-  rm -f "$tmp"
+  if is_arch; then
+    say "Docker is not installed. It can be installed with pacman, which also updates the rest of your system (needs sudo)."
+    case "$(ask 'Install it now? [y/N] ')" in [Yy]*) ;; *) die "Install Docker, then run this again." ;; esac
+    arch_install docker docker-compose docker-buildx ||
+      die "Docker could not be installed. Try: sudo pacman -Syu docker docker-compose docker-buildx"
+  else
+    say "Docker is not installed. It can be installed with Docker's own script from https://get.docker.com (needs sudo)."
+    case "$(ask 'Install it now? [y/N] ')" in [Yy]*) ;; *) die "Install Docker, then run this again." ;; esac
+    command -v curl >/dev/null || install_pkg curl || die "curl is needed for that. Install curl, then run this again."
+    tmp="$(mktemp)"
+    curl -fsSL https://get.docker.com -o "$tmp" && sh "$tmp" || die "Docker could not be installed. See https://docs.docker.com/engine/install/"
+    rm -f "$tmp"
+  fi
 fi
 DOCKER=(docker)
 if ! docker info >/dev/null 2>&1; then
@@ -58,6 +70,10 @@ if ! docker info >/dev/null 2>&1; then
     as_root systemctl enable --now docker
   fi
   if ! "${DOCKER[@]}" info >/dev/null 2>&1; then
+    # A kernel upgrade removes the running kernel's modules, which Docker needs
+    if is_arch && [ ! -d "/usr/lib/modules/$(uname -r)" ]; then
+      die "Docker can't start until you restart the computer, because the kernel was updated. Restart, then run this again."
+    fi
     die "Docker isn't running. Start it (Docker Desktop, or: sudo systemctl start docker), then run this again."
   fi
 fi
@@ -69,9 +85,14 @@ has_plugin buildx || missing="${missing:+$missing and }Buildx"
 if [ -n "$missing" ]; then
   [ "$(uname)" = Linux ] || die "Gamehost also needs Docker $missing. Update Docker Desktop, then run this again."
   say "Gamehost also needs Docker $missing, not installed here."
+  if is_arch; then say "Installing with pacman also updates the rest of your system."; fi
   case "$(ask 'Install it now? [y/N] ')" in [Yy]*) ;; *) die "Install Docker $missing, then run this again." ;; esac
-  has_plugin compose || install_pkg docker-compose-plugin docker-compose-v2 docker-cli-compose docker-compose
-  has_plugin buildx || install_pkg docker-buildx-plugin docker-buildx docker-cli-buildx
+  if is_arch; then
+    arch_install docker-compose docker-buildx
+  else
+    has_plugin compose || install_pkg docker-compose-plugin docker-compose-v2 docker-cli-compose docker-compose
+    has_plugin buildx || install_pkg docker-buildx-plugin docker-buildx docker-cli-buildx
+  fi
   has_plugin compose && has_plugin buildx ||
     die "Docker $missing could not be installed. See https://docs.docker.com/engine/install/ and run this again."
 fi
